@@ -247,7 +247,7 @@ class EngineControl:
     """ProcessEngine's control commands and the wait for their answers."""
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
-        """Resize the expert cache to leave `reserve_mib` free (None: the starting reserve); returns the engine's
+        """Resize the expert cache to leave `reserve_mib` free (None: the reserve the engine keeps now); returns the engine's
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
 

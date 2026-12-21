@@ -353,7 +353,9 @@ wake permits loading it again. These routes run no external commands.
 
 ## Lending VRAM: `POST /v1/vram`
 
-On [Mistral 5](models/mistral5.md#lending-vram) or with `--vram-elastic`, post `{"reserve_mib": N}` to keep N MiB free or `{"reserve_mib": null}` to restore the startup reserve.
+On [Mistral 5](models/mistral5.md#lending-vram), with `--vram-elastic`, or on an engine whose KV cache is elastic, post
+`{"reserve_mib": N}` to keep N MiB free (`{"reserve_mib": null}`: the reserve the engine keeps now). The reserve it sets is the
+engine's from then on: the elastic KV takes its room and gives it back against it, and the ceiling the `kv` line states moves with it.
 A resize needs a gap between requests. Idle, it applies at once and answers `200` with the new figures. While a request runs it is
 queued and answered `202 {"status": "pending"}`: it applies when the running requests have finished, and requests that arrive meanwhile
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a
