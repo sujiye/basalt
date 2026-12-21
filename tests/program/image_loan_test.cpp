@@ -171,6 +171,17 @@ int main() {
         const auto unset_short = kv_budget_room(std::nullopt, now, reserve, reserve - 1);
         CHECK(unset_short.planned == -1 && unset_short.usable == -1);
     }
+    // The reserve the engine keeps is what a regrow plans against: raising it by 512 MiB takes 512 MiB out of the
+    // room the cache may map, which is what a `VRAM <reserve_mib>` command does to the engine's reserve.
+    {
+        constexpr int64_t mib = 1 << 20, tracked = 10 * 1024 * mib, live = 900 * mib;
+        const int64_t budget = kv_startup_budget(603 * mib, tracked);
+        const auto lent = kv_budget_room(budget, tracked, 256 * mib, live);
+        const auto kept = kv_budget_room(budget, tracked, 768 * mib, live);
+        CHECK(lent.planned == 320 * mib && lent.usable == lent.planned);
+        CHECK(kept.planned == -192 * mib && kept.usable == kept.planned);
+        CHECK(kept.usable - lent.usable == -512 * mib);
+    }
     // the ceiling: each session in turn backs what the spare bytes pay for, on the 256-cell grid, up to its context;
     // the bytes are what backing those cells adds
     {

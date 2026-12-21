@@ -99,7 +99,7 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
 // the way
 bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
                           const std::function<bool(std::string&)>& before_reclaim) {
-    // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
+    // `VRAM` alone: the reserve the engine keeps free now (--vram-reserve-mib at the start, or the last command's)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
     const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
@@ -115,9 +115,10 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         e = for_sleep ? "SLEEP and WAKE: not with a layer split (--gpu-mode split)" : "VRAM: not with a layer split (--gpu-mode split)";
         return false;
     }
-    if ((!o.vram_elastic && !for_sleep) || !xcache.segmented()) {
+    // an elastic KV leaves the cache segmented too: its tail is lent to the KV, so its VRAM resizes the same way
+    if ((!o.vram_elastic && kv_floor <= 0 && !for_sleep) || !xcache.segmented()) {
         e = for_sleep ? "SLEEP needs a segmented expert cache (an elastic KV cache or --vram-elastic)"
-                      : "VRAM needs an engine started with --vram-elastic (one NVIDIA GPU, --serve)";
+                      : "VRAM needs an engine started with --vram-elastic or an elastic KV cache (one NVIDIA GPU, --serve)";
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
@@ -291,6 +292,12 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         }
     }
     release_quota_homes();
+    // the reserve is what kv_fit, the cache's regrow and the KV's ceiling read from now on: a later regrow must not
+    // take back the VRAM this command gave (SLEEP and WAKE keep the start's: WAKE returns to it)
+    if (!for_sleep) {
+        o.vram_reserve_mib = (int) reserve;
+        kv_ceiling_note();
+    }
     relend();
     basalt::core::gpu_mem_info(&free_b, &total_b);
     // a SLEEP asks for all the cache can give: the reserve it passes for that is no figure to print

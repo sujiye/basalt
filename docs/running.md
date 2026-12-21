@@ -329,7 +329,9 @@ wake permits loading it again. These routes run no external commands.
 
 ## Lending VRAM: `POST /v1/vram`
 
-With `--vram-elastic`, `POST /v1/vram` with `{"reserve_mib": N}` resizes the expert cache to keep N MiB free (`null`: the start's reserve).
+An engine started with `--vram-elastic`, or one whose KV cache is elastic, takes `POST /v1/vram` with `{"reserve_mib": N}`, which resizes
+the expert cache to keep N MiB free (`null`: the reserve the engine keeps now). The reserve it sets is the engine's from then on: the elastic KV takes
+its room and gives it back against it, and the ceiling the `kv` line states moves with it.
 A resize needs a gap between requests. Idle, it applies at once and answers `200` with the new figures. While a request runs it is
 queued and answered `202 {"status": "pending"}`: it applies when the running requests have finished, and requests that arrive meanwhile
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a

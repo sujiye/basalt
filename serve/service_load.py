@@ -149,10 +149,10 @@ class ServiceLoad:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
 
     def vram(self, reserve_mib: int | None) -> dict:
-        """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request
+        """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the reserve the engine keeps now). Applied now when no request
         runs; otherwise queued ({"status": "pending"}), replacing an earlier queued one, and applied when the running
-        requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs
-        --vram-elastic; an unloaded engine applies it on load."""
+        requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs an elastic
+        KV or --vram-elastic; an unloaded engine applies it on load."""
         if not hasattr(self.engine, "vram"):
             raise ValueError("this engine cannot resize its VRAM use")
         mine = {"reserve_mib": reserve_mib}
