@@ -70,6 +70,9 @@ struct Options : CommonOptions {
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
     int64_t vram_segment_mib = model::flag_default::vram_segment_mib;
+    /// --kv-protect-slots: with N or more slots running in a round, the room the KV gives back stays with the KV and
+    /// the expert cache maps it again only on a round under N slots. 0: off.
+    int kv_protect_slots = model::flag_default::kv_protect_slots;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk

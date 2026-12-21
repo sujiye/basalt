@@ -790,6 +790,7 @@ private:
     static constexpr int kRegrowRetryRounds = 256;
     bool regrow_short_ = false;        ///< one card: the last regrow left evicted experts without their slots
     int regrow_wait_ = 0;              ///< rounds left until room_take tries that regrow again
+    bool kv_protect_hold_ = false;     ///< --kv-protect-slots: the round that began ran N or more slots, so the cache keeps the room the KV gave back
     /// per slot: the positions a trim refused while a prompt's loan was out keeps (-1: none); applied once the loan is
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;

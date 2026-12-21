@@ -74,6 +74,7 @@ bool Engine::round_begin(int running, std::string& e) {
     }
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    kv_protect_hold_ = o.kv_protect_slots > 0 && running >= o.kv_protect_slots;   // --kv-protect-slots: the cache keeps what these slots gave back
     chains_[1].unkept = false;   // nothing is in flight here: a stage 0 that failed after its reserve must not hold the flag
     if (give_back_due_) {
         give_back_due_ = false;
