@@ -395,6 +395,7 @@ void Engine::trims_due_apply() {
 void Engine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
+    if (kv_protect_hold_) return;   // --kv-protect-slots: the cache waits while those slots run (regrow_due_ stays set)
     if (!regrow_due_) {
         // one card: an earlier regrow fell short of the evicted experts (no room then). Try again now and then, and only
         // with no read open and no loan out, so the retry never moves the cache under a prompt's layout.

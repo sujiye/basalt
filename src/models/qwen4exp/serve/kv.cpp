@@ -360,6 +360,7 @@ bool Engine::cache_regrow(std::string& e) { return cache_regrow_side(kv_side(0),
 bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     basalt::core::ExpertCache& xc = *sd.cache;
     if (!xc.segmented()) return true;
+    if (kv_protect_hold_) return true;   // --kv-protect-slots: the room stays with the KV until a round runs under that many slots
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
     const bool owed = regrow_refill_due(*sd.evicted, xc.slots());
     if (xc.mapped_bytes() >= xc.full_bytes() && !owed) return true;
