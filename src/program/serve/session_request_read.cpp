@@ -286,6 +286,9 @@ Flow SessionRequest::read_to(int64_t to) {
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
+    // --prompt-cache-every: the position the next periodic checkpoint is due at, 0 when the model keeps none
+    const int64_t periodic_every = rt_.session().periodic_checkpoint_every();
+    int64_t next_periodic = periodic_every;
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
                                        blocks_[next_block_].at + blocks_[next_block_].n_rows <= to;
@@ -459,6 +462,16 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         runtime_.pp_reached = std::max(runtime_.pp_reached, at);
         progress_line("PP", at);
+        // A checkpoint at the read's own multiple too: a later request resumes from inside a long prompt instead of
+        // only from its root or its last turn boundary.  The state is the one the read has reached, so the position
+        // is this chunk's end; a state that refuses is noted, not an error.
+        if (periodic_every > 0 && at >= next_periodic && at < to) {
+            if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+            next_periodic = at + periodic_every;
+        }
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
