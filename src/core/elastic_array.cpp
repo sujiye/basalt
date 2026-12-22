@@ -373,12 +373,14 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
         }
     }
     if (dst_need_ro) {
+        // Armed before the call: a failing set_access may have flipped some granules already, and those extents must
+        // go back to write access below, or the slot writes them read-only without a privatization.
+        dst_ro = true;
         if (!vmm::set_access(base_, share_bytes, true)) {
             rollback();
             err = "cannot mark shared destination pages read-only";
             return 0;
         }
-        dst_ro = true;
     }
     bool src_need_ro = false;
     for (size_t i = 0; i < share_pages; ++i)

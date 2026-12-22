@@ -741,7 +741,7 @@ private:
     bool cards_idle(const char* what, std::string& e);
     bool privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail = false);
     bool drop_shared_slot(int b, std::string& e);
-    bool zero_slot(int b, std::string& e, int64_t keep_cells = -1);
+    bool zero_slot(int b, std::string& e, int64_t keep_positions = -1);   ///< the positions a read starting at 0 needs backed now
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     int64_t slot_kv_held(int b);   ///< the cells every stage of slot b holds: the least one backs (-1: none)
     int64_t slot_kv_reback(int b, int64_t cells_before, int64_t positions) const;   ///< positions to back again after a release
@@ -800,7 +800,8 @@ private:
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;
     /// per slot: the positions its session last asked to back (`Session::kv_back`: admission's prompt and window, a
-    /// window's growth, -1: none yet); a release of the slot's cells backs them again at most as far as these
+    /// window's growth, -1: none yet) — the room it was admitted for; a release of the slot's cells backs them again
+    /// to that room. Read from the read thread (zero_slot) while the serving thread may still resize it here
     std::vector<int64_t> slot_back_want_;
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};

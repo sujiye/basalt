@@ -25,12 +25,20 @@ inline int64_t cells_for_positions(int64_t positions, int64_t max_cells, int seg
 }
 
 /// The positions to back a slot again after releasing its cells (a shared prefix dropped, a privatize tail trim): the
-/// cells it held before the release (`cells_before`), no more than its request asked to back (`want`; < 0 when unknown)
-/// and `window_cells` over `positions` at the least (`cells_for_positions`' guard).
+/// room its request was admitted for (`want`: the positions its session asked to back, `Session::kv_back`; < 0 when no
+/// request stands), or what it held before those (`cells_before`; < 0 when it held none) when none does, never below
+/// `positions` (`cells_for_positions`' guard). The floor is the point: a release whose own re-back failed, or a trim
+/// that ran before a refusal, leaves the slot below the room its request was admitted for, and the read that follows
+/// starts from position 0 over the whole prompt.
+///
+/// `want` counts POSITIONS, not cells: asking for `want` positions is what the request's own `Session::kv_back` asked
+/// for, so backing to `want` reproduces exactly the room it was admitted for (`cells_for_positions(want)` cells) and no
+/// more. Capping that at `cells_before` instead held the slot one window short whenever it had been trimmed or a
+/// re-back refused; a slot holding more than this simply keeps it (`Engine::slot_kv_back` only grows). `window_cells`
+/// converts `cells_before`, which counts cells, into the same unit.
 inline int64_t reback_positions(int64_t cells_before, int64_t want, int64_t positions, int64_t window_cells) {
-    if (cells_before <= 0) return positions;
-    const int64_t cells = want >= 0 ? std::min<int64_t>(cells_before, want + window_cells) : cells_before;
-    return std::max<int64_t>(positions, cells - window_cells);
+    if (want < 0) return std::max<int64_t>(positions, std::max<int64_t>(cells_before, 0) - window_cells);
+    return std::max<int64_t>(positions, want);
 }
 
 /// The cells a position's step takes beyond it when a request grows: a slot's smaller step, or the solo session's.

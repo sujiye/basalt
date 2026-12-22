@@ -136,27 +136,41 @@ int main() {
     // the pool's headroom for the batch windows' graphs: only beside slots that run batch kernels
     check(pool_graph_headroom(true, true) == kGraphHeadroom && pool_graph_headroom(false, true) == 0 && pool_graph_headroom(true, false) == 0,
           "the graph headroom stands beside batch slots alone");
-    // a slot released and backed again (a shared prefix dropped, a privatize tail trim): what it held before, no farther
-    // than its request asked to back, and at least what the caller needs now
+    // a slot released and backed again (a shared prefix dropped, a privatize tail trim): the room its request was
+    // admitted for (want, a count of positions), or what it held before when no request stands, never less than the
+    // positions the caller needs backed now
     {
         constexpr int64_t seg = 8, win = 2 * seg + 64, cap = 1 << 30;
         const auto need = [&](int64_t p) { return cells_for_positions(p, cap, (int) seg); };
         // a 33.7k prompt's admission backing comes back whole for the read's first 8k-token chunk
         const int64_t held = need(33721), back = reback_positions(held, 33721, 8192, win);
         check(back == 33721 && need(back) == held, "a released slot backs its admission's cells again");
+        // a release that failed to back again, or a trim that ran before a refusal, leaves the slot short: the read
+        // that follows comes into it from 0 and needs the whole room it was admitted for, not the short count. The
+        // room is cells_needed(want), so the re-back asks for `want` positions — not one window short of it.
+        check(reback_positions(12288, 33721, 8192, win) == 33721 &&
+                  reback_positions(0, 33721, 8192, win) == 33721 &&
+                  reback_positions(-1, 33721, 8192, win) == 33721 &&
+                  need(reback_positions(12288, 33721, 8192, win)) == need(33721) &&
+                  need(reback_positions(12288, 33721, 8192, win)) > 12288,
+              "a short slot comes back to the room its request was admitted for");
         // a longer parked conversation's backing is not mapped again past what the new, shorter request asked for
         check(reback_positions(40000, 10080, 8192, win) == 10080 && need(10080) == 10160,
               "the re-back stops at the request's own room");
         // short of any known request, what it held before; never below what the caller needs now
         check(reback_positions(40000, -1, 8192, win) == 40000 - win && reback_positions(40000, 100, 8192, win) == 8192 &&
-                  reback_positions(0, 33721, 8192, win) == 8192 && reback_positions(50, 33721, 8192, win) == 8192,
+                  reback_positions(0, -1, 8192, win) == 8192 && reback_positions(-1, -1, 8192, win) == 8192 &&
+                  reback_positions(-1, 100, 8192, win) == 8192,
               "the re-back never falls below what the caller needs");
-        for (const int64_t before : {1024, 8192, 20080, 33801, 40000})
+        for (const int64_t before : {-1, 0, 50, 1024, 8192, 12288, 20080, 33801, 40000})
             for (const int64_t want : {8192, 10080, 20000, 33721, 40000, -1})
                 for (const int64_t pos : {0, 4096, 8192, 20000, 33721}) {
                     const int64_t r = reback_positions(before, want, pos, win);
-                    const int64_t top = want >= 0 ? std::min(before, need(want)) : before;
-                    check(need(r) == std::max(need(pos), top), "the re-back backs the held cells up to the request's room");
+                    const int64_t had = std::max<int64_t>(before, 0);
+                    // want counts positions: the room it names is cells_needed(want); no request standing, what it held
+                    check(need(r) == std::max(need(pos), want >= 0 ? need(want) : had),
+                          "the re-back backs the room the request was admitted for, or what the slot held");
+                    check(r >= pos && (want < 0 || r >= want), "the re-back reaches the request's room");
                 }
     }
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");

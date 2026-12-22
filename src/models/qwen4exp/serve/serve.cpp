@@ -247,6 +247,9 @@ void Engine::warm_prompt_path(Session& s) {
     const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
+    // The warm prompts' rooms are not a request's: the slot holds cells0 again, so a later release of its cells backs
+    // what it holds, not the warm prompt's size. (kv_release does not go through Session::kv_trim, which clears it.)
+    note_slot_kv_back(0, -1);
     drive.d.usage = usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();

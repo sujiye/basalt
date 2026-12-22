@@ -206,7 +206,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     if (solo_win_) return e_.solo_window(*this, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
+    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (r.pos > 0 && !e_.privatize_slot(b_, r.pos, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.chain(0).out, e_.chain(0).out + r.n_tokens, r.row_tokens);
@@ -613,6 +613,9 @@ Result Session::kv_back(int64_t positions) {
 void Session::kv_trim(int64_t positions) {
     if (positions == 0) {
         clear_drawn();
+        // The conversation's room no longer stands: a release below backs what the slot holds, not this room. Without
+        // it a later slot's request would find the previous, longer conversation's room and map it in full.
+        e_.note_slot_kv_back(b_, -1);
         if (e_.solo_b_ == b_ || (b_ == 0 && e_.solo_b_ < 0)) e_.clear_solo_proposal();
     }
     e_.slot_kv_trim(b_, positions);
@@ -726,7 +729,8 @@ Result Session::save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv
 Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
     clear_drawn();
     std::string err;
-    if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
+    // a pool refusal leaves the parked conversation in the cache (restore_image reparks it); any other failure drops it
+    if (!e_.slot_restore_cells(b_, kv, positions, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     return {};
 }
 
@@ -798,7 +802,7 @@ Result Session::restore_cells_read(const std::vector<basalt::core::ConversationK
     clear_drawn();
     std::string err;
     if (!streams_cells()) return {Status::NotImplemented, "a layer split's cells are copied"};
-    if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {Status::Error, err};
+    if (!e_.slot_restore_cells_read(b_, shapes, kv, positions, err)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     return {};
 }
 
@@ -846,7 +850,9 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {Status::Error, err};
+    // a pool short of the room this read's slot was admitted for waits as any refused fit does (BWAIT); any other
+    // failure of the zeroing ends the read, as the commit and the slot read below do
+    if (r.pos == 0 && !e_.zero_slot(b_, err, r.n_tokens)) return {e_.kv_short ? Status::Refused : Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
