@@ -25,6 +25,18 @@ inline bool lag_turn_checkpoint(int64_t to, int64_t turn, int64_t last, int64_t 
     return to == turn && turn > 0 && turn < last && last - turn <= lag;
 }
 
+/// --prompt-cache-every: the stride checkpoints inside a long prompt's read.  `due(at, to)` at a chunk end `at` of
+/// the read up to `to`, once the read has reached `next`; never at the part's own end `to` (a root or turn checkpoint
+/// lands there when the part has one).  `take(at)` moves the next due position one stride past the chunk end taken.
+struct PeriodicCheckpoint {
+    int64_t every = 0;   // 0: the model keeps none
+    int64_t next = 0;
+    PeriodicCheckpoint() = default;
+    explicit PeriodicCheckpoint(int64_t stride) : every(stride), next(stride) {}
+    bool due(int64_t at, int64_t to) const { return every > 0 && at >= next && at < to; }
+    void take(int64_t at) { next = at + every; }
+};
+
 /// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
 inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
     if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);

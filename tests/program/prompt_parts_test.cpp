@@ -84,6 +84,27 @@ int run_prompt_parts_test() {
         check(!lag_turn_checkpoint(100, 100, 101, 0), "a model without a checkpoint lag reads the tail as its own part");
     }
     {
+        using basalt::program::serve::PeriodicCheckpoint;
+        PeriodicCheckpoint off(0);
+        check(!off.due(16384, 34973) && !off.due(1, 2), "a model without a periodic stride takes none");
+        PeriodicCheckpoint p(16384);
+        check(!p.due(16383, 34973), "a chunk end before the first stride is not due");
+        check(p.due(16384, 34973) && !p.due(16384, 16384),
+              "the stride is due at its multiple inside the part, never at the part's own end");
+        p.take(23552);   // the chunk ended past the multiple: the next is a stride past the chunk end taken
+        check(!p.due(23552, 34973) && !p.due(39935, 50000) && p.due(39936, 50000),
+              "one checkpoint per stride, the next a stride past the chunk end that took it");
+        p.take(39936);
+        check(p.due(56320, 60000) && !p.due(56320, 56320) && !p.due(50000, 50000),
+              "a later stride is due again inside the part and not once the read reaches its end");
+        p.take(56320);
+        check(!p.due(56321, 60000) && p.due(72704, 80000), "taking a chunk end moves the next due a full stride on");
+        PeriodicCheckpoint exact(4);
+        check(exact.due(4, 5) && exact.due(5, 6), "any chunk end past the due position fires, exact or not");
+        exact.take(4);
+        check(!exact.due(7, 100) && exact.due(8, 100), "a taken stride is not due again early");
+    }
+    {
         using Groups = std::vector<std::vector<size_t>>;
         struct Slot { int64_t p, pend_check; std::vector<int> pend; };
         std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
