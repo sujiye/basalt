@@ -271,16 +271,28 @@ int sessions(Context& context) {
         std::vector<int> devs;
         ~KvReservoirGuard() { for (const int d : devs) basalt::core::KvArena::set_card_reservoir(d, nullptr); }
     } kv_reservoir_guard;
-    if (o.kv_floor != 0 && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
-        basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: every session's KV is allocated whole at start and held, so "
-                             "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str());
-    } else if (o.kv_floor != 0) {
+    // A warm ceiling asks for the same reservoir without a floor: the pages are kept above it instead of released.
+    const bool want_reservoir = o.kv_floor != 0 || o.kv_warm_mib > 0;
+    const std::string want_what = o.kv_floor != 0
+        ? "--kv-pool " + basalt::core::kv_floor_text(o.kv_floor)
+        : "--kv-warm-mib " + std::to_string(o.kv_warm_mib);
+    if (want_reservoir && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
+        if (o.kv_floor != 0) {
+            basalt::log::info("basalt kv", "qwen4exp: %s: every session's KV is allocated whole at start and held, so "
+                                 "the floor is held already", want_what.c_str());
+        } else {
+            basalt::log::warn("basalt kv", "qwen4exp: %s needs the elastic KV and the driver's virtual memory "
+                                 "management; every session's KV is allocated whole and no page is kept warm",
+                                 want_what.c_str());
+        }
+    } else if (want_reservoir) {
         for (size_t k = 0; k <= stages.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const basalt::core::OnDevice on_k(dev);
             auto pool = std::make_unique<basalt::core::SharedKvPool>();
             if (std::string why; !pool->open_reservoir(why))
-                return fatal_start_error("--kv-pool " + basalt::core::kv_floor_text(o.kv_floor) + ", CUDA" + std::to_string(dev) + ": " + why);
+                return fatal_start_error(want_what + ", CUDA" + std::to_string(dev) + ": " + why);
+            if (o.kv_warm_mib > 0) pool->reservoir.set_warm_ceiling((uint64_t) o.kv_warm_mib << 20);
             basalt::core::KvArena::set_card_reservoir(dev, &pool->reservoir);
             kv_reservoir_guard.devs.push_back(dev);
             context.kv_pools.push_back(std::move(pool));

@@ -73,6 +73,11 @@ struct Options : CommonOptions {
     /// --kv-protect-slots: with N or more slots running in a round, the room the KV gives back stays with the KV and
     /// the expert cache maps it again only on a round under N slots. 0: off.
     int kv_protect_slots = model::flag_default::kv_protect_slots;
+    /// --kv-warm-mib: keeps the KV pages a conversation gave back, up to this many MiB per card, instead of releasing
+    /// them to the driver, so a later grow reuses them without a new allocation. 0: every page above the floor goes
+    /// back to the driver, as without a reservoir. It saves the driver call, not the write - the bytes are zeroed again
+    /// when they are backed - so it does not by itself raise the prefix-hit rate.
+    int64_t kv_warm_mib = model::flag_default::kv_warm_mib;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk

@@ -915,6 +915,45 @@ bool Engine::df_rings(int b, std::string& e) {
     return false;
 }
 
+// The pages a conversation gave back above the KV floor and the reservoir kept warm (--kv-warm-mib): device memory the
+// expert cache could have used. A regrow that is about to run asks for that room, so the warm pages go back to the driver
+// first and the cache takes it. Nothing when no page is warm or no cache is below its size, so the common path costs one
+// locked read per pool (kv_warm_trim runs beside a regrow, not every round: room_take returns early without regrow_due_).
+void Engine::kv_warm_trim() {
+    if (o.kv_warm_mib <= 0 || kv_pools.empty()) return;
+    bool warm = false;
+    for (const auto& p : kv_pools) warm = warm || p->reservoir.warm_pages() > 0;
+    if (!warm) return;
+    bool short_of_room = false;   // the demand for the room: some side's cache is below its size
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const basalt::core::ExpertCache& xc = *kv_side(k).cache;
+        if (xc.segmented() && xc.mapped_bytes() < xc.full_bytes()) { short_of_room = true; break; }
+    }
+    if (!short_of_room) return;
+    // a prompt's loan is out: its experts are not home, and kv_drain refuses under one (room_take only skips that check
+    // for a split, so a single card would log the refusal on every regrow)
+    for (const PfPart& p : pf_parts)
+        if (!p.lent.empty()) return;
+    const uint64_t before = [&] {
+        uint64_t b = 0;
+        for (const auto& p : kv_pools) b += p->reservoir.warm_bytes();
+        return b;
+    }();
+    std::string e;
+    if (!kv_drain(e)) {   // a warm page may still be mapped by a kernel: nothing is released under one
+        basalt::log::warn("basalt serve", "warm KV pages: %s", e.c_str());
+        return;
+    }
+    for (const auto& p : kv_pools) (void) p->reservoir.trim_warm();
+    uint64_t after = 0;
+    for (const auto& p : kv_pools) after += p->reservoir.warm_bytes();
+    if (after >= before) return;
+    regrow_due_ = true;
+    basalt::log::info("basalt kv", "warm KV pages: %llu MiB of the %llu MiB the KV kept went back to the cards and the "
+                                   "expert cache takes the room",
+                      (long long) ((before - after) >> 20), (long long) (before >> 20));
+}
+
 bool Engine::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow, bool to_zero) {
     return kv_release_side(kv_side(0), s, cells, e, regrow, to_zero);
 }

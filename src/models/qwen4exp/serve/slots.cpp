@@ -389,6 +389,8 @@ void Engine::room_take() {
     // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
     for (const PfPart& p : pf_parts)
         if (!stages.empty() && !p.lent.empty()) return;
+    // The room this regrow takes comes first from the pages the KV kept warm (--kv-warm-mib): they go back to the cards.
+    kv_warm_trim();
     bool all = true;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         std::string e;

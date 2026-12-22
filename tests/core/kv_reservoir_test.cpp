@@ -1,6 +1,7 @@
 // core::KvReservoir with a counting page source (CPU only): the floor is created at hold and kept, take and give move pages
 // between the free list and the users, growth above the floor creates pages that give releases again, the floor never
 // shrinks, a reservoir holding nothing is inactive, one opened before its floor counts the pages already out toward it;
+// a warm ceiling (--kv-warm-mib) keeps what give would release and a grow reuses it, and a trim stops at the floor;
 // and the --kv-pool value parse (kv_floor.hpp).
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/kv_reservoir.hpp"
@@ -139,6 +140,59 @@ int main() {
             (void) r.take();
         }
         check(f.alive == 1, "only the pages in use outlive the reservoir (their users give them back)");
+    }
+    {   // --kv-warm-mib: a page given back above the floor is kept, and a grow reuses it
+        Fake f;
+        KvReservoir r;
+        r.hold(4 * G, G, f.source(), err);
+        r.set_warm_ceiling(2 * G);
+        std::vector<unsigned long long> out;
+        for (int i = 0; i < 6; ++i) out.push_back(r.take());
+        check(f.created == 6 && r.owned_pages() == 6 && f.alive == 6, "growth above the floor creates pages");
+        r.give(out[2]);
+        r.give(out[3]);
+        check(r.free_pages() == 0 && r.warm_pages() == 2 && r.warm_bytes() == 2 * G && f.released == 0 &&
+              r.owned_pages() == 6 && r.reusable_pages() == 2 && r.free_bytes() == 2 * G,
+              "a page given back above the floor is kept warm up to the ceiling, not released");
+        std::vector<unsigned long long> got;
+        for (int i = 0; i < 2; ++i) got.push_back(r.take());
+        check(f.created == 6 && f.alive == 6 && r.warm_pages() == 0 && r.owned_pages() == 6,
+              "a grow takes the warm pages before it asks the card for anything");
+        for (const unsigned long long h : got) r.give(h);
+        check(r.warm_pages() == 2 && r.owned_pages() == 6 && f.released == 0, "and they come back to the warm pool");
+        // a lowered ceiling releases the pages it exceeds, oldest first, but never the floor's own
+        r.set_warm_ceiling(G);
+        check(r.warm_pages() == 1 && f.released == 1 && r.owned_pages() == 5 && r.floor_pages() == 4,
+              "a lowered ceiling releases the oldest warm page it exceeds");
+    }
+    {   // a trim never takes the floor's pages: with the floor whole, what a zero ceiling would release stays
+        Fake f;
+        KvReservoir r;
+        r.hold(2 * G, G, f.source(), err);
+        r.set_warm_ceiling(G);
+        const unsigned long long a = r.take(), b = r.take(), c = r.take();
+        check(r.owned_pages() == 3 && f.created == 3, "one page is created above the floor");
+        r.give(a);
+        r.give(b);
+        r.give(c);
+        check(r.owned_pages() == 2 && r.warm_pages() == 1 && r.free_pages() == 1 && f.released == 1,
+              "the ceiling keeps one page and the rest go back as the floor or the driver takes them");
+        r.set_warm_ceiling(0);
+        check(r.warm_pages() == 1 && r.owned_pages() == 2 && f.released == 1,
+              "the floor holds what a zero ceiling would have released");
+    }
+    {   // the destructor releases the warm pages too
+        Fake f;
+        {
+            KvReservoir r;
+            r.open(G, f.source());
+            r.set_warm_ceiling(2 * G);
+            const unsigned long long a = r.take(), b = r.take();
+            r.give(a);
+            r.give(b);
+            check(r.warm_pages() == 2 && f.alive == 2 && f.released == 0, "with no floor both pages are kept warm");
+        }
+        check(f.alive == 0 && f.released == 2, "the warm pages are released with the reservoir");
     }
     {   // the flag value
         int64_t v = 7;

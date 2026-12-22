@@ -41,6 +41,11 @@ CASES = [
     ("qwen4exp", ["--kv-protect-slots", "-2"], None, "qwen4exp.kv_protect_slots=0"),   # raised to the flag's minimum
     ("qwen4exp", ["--kv-protect-slots", "2x"], 2, "--kv-protect-slots needs an integer within range"),
     ("gemma4", ["--kv-protect-slots", "2"], 2, "unknown argument: --kv-protect-slots"),  # one model's flag
+    ("qwen4exp", ["--kv-warm-mib", "1024"], None, "qwen4exp.kv_warm_mib=1024"),         # MiB of pages kept warm
+    ("qwen4exp", ["--kv-warm-mib", "0"], None, "qwen4exp.kv_warm_mib=0"),               # 0: off
+    ("qwen4exp", ["--kv-warm-mib", "-2"], None, "qwen4exp.kv_warm_mib=0"),              # raised to the flag's minimum
+    ("qwen4exp", ["--kv-warm-mib", "1024x"], 2, "--kv-warm-mib needs an integer within range"),
+    ("gemma4", ["--kv-warm-mib", "1024"], 2, "unknown argument: --kv-warm-mib"),        # one model's flag
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
     ("-", ["--conversation-cache-slots", "7x"], 2, "--conversation-cache-slots needs a nonnegative integer within range"),
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),

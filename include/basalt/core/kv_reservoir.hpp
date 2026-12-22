@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -33,6 +34,13 @@ struct PageSource {
 };
 /// The current device's virtual memory management as a page source (kv_reservoir.cpp).
 PageSource vmm_page_source();
+
+/// A page given back above the floor and KEPT instead of released to the driver: its handle and the tick it was given.
+/// Ticks only increase, so a deque of these stays ordered oldest-first and the oldest is the first to go.
+struct WarmPage {
+    unsigned long long handle;
+    uint64_t tick;
+};
 
 class KvReservoir {
 public:
@@ -92,8 +100,8 @@ public:
     bool active() const { return open_.load(std::memory_order_acquire); }
     uint64_t granule() const { return gran_; }
 
-    /// A page: a free one of the floor, else one created now (counted above the floor). 0 when the device has none to give;
-    /// `out_of_memory` then says whether that was the cause.
+    /// A page: a free one of the floor, else a warm one kept above it, else one created now (counted above the floor).
+    /// 0 when the device has none to give; `out_of_memory` then says whether that was the cause.
     unsigned long long take(bool* out_of_memory = nullptr) {
         const std::lock_guard<std::mutex> lk(mu_);
         if (out_of_memory) *out_of_memory = false;
@@ -102,12 +110,18 @@ public:
             free_.pop_back();
             return h;
         }
+        if (!warm_.empty()) {
+            const unsigned long long h = warm_.back().handle;   // the latest kept first, as the free pages are
+            warm_.pop_back();
+            return h;
+        }
         const unsigned long long h = src_.create(gran_, out_of_memory);
         if (h == 0) return 0;
         ++owned_;
         return h;
     }
-    /// A page back, unmapped everywhere: kept while the floor is not whole, released otherwise.
+    /// A page back, unmapped everywhere: kept while the floor is not whole, kept warm above it while the warm ceiling has
+    /// room, released to the driver otherwise.
     void give(unsigned long long h) {
         if (h == 0) return;
         const std::lock_guard<std::mutex> lk(mu_);
@@ -115,13 +129,45 @@ public:
             free_.push_back(h);
             return;
         }
+        // Above the floor a page is KEPT while the warm ceiling has room, so a later grow takes it back without asking
+        // the driver; past the ceiling it goes back to the driver as before. What this saves is the driver call, NOT a
+        // write: ElasticArray::ensure_extents zeroes every range it backs, so a reused page's bytes are still written.
+        if (warm_ceiling_ > 0 && (warm_.size() + 1) * gran_ <= warm_ceiling_) {
+            warm_.push_back(WarmPage{h, ++tick_});
+            return;
+        }
         src_.release(h);
         --owned_;
     }
-    /// The free pages of the floor: what take() hands out without creating.
+    /// Keeps given-back pages above the floor up to `bytes` instead of releasing them to the driver. 0 keeps none (the
+    /// behaviour without a warm ceiling: every page above the floor goes back to the driver). Pages past a LOWERED
+    /// ceiling go back at once, but never below the floor: the pages the floor holds are the floor's, not the ceiling's.
+    void set_warm_ceiling(uint64_t bytes) {
+        const std::lock_guard<std::mutex> lk(mu_);
+        warm_ceiling_ = bytes;
+        trim_warm_locked();
+    }
+    /// Releases the oldest warm pages until what is kept is within the warm ceiling, stopping at the floor; returns how
+    /// many went. The device is NOT synchronised here: the caller quiesces first (every other KV mover does), because a
+    /// page being released may still be mapped by a kernel.
+    uint64_t trim_warm() {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return trim_warm_locked();
+    }
+    /// The free pages of the floor: what take() hands out of the floor without creating.
     uint64_t free_pages() const {
         const std::lock_guard<std::mutex> lk(mu_);
         return free_.size();
+    }
+    /// The pages kept warm above the floor.
+    uint64_t warm_pages() const {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return warm_.size();
+    }
+    /// Every page take() hands out without creating: the floor's free pages and the warm ones above it.
+    uint64_t reusable_pages() const {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return free_.size() + warm_.size();
     }
     uint64_t floor_pages() const { return floor_.load(std::memory_order_acquire); }
     /// Every page the reservoir has, in use or free.
@@ -130,19 +176,39 @@ public:
         return owned_;
     }
     uint64_t floor_bytes() const { return floor_pages() * gran_; }
-    /// The device bytes of the free pages (what a grow takes without new device memory) and of every page.
-    uint64_t free_bytes() const { return free_pages() * gran_; }
+    /// The device bytes of the pages a grow takes without new device memory (the floor's free ones and the warm ones)
+    /// and of every page.
+    uint64_t free_bytes() const { return reusable_pages() * gran_; }
+    /// The device bytes of the pages kept warm above the floor.
+    uint64_t warm_bytes() const {
+        const std::lock_guard<std::mutex> lk(mu_);
+        return warm_.size() * gran_;
+    }
     uint64_t owned_bytes() const { return owned_pages() * gran_; }
 
 private:
+    /// Releases the oldest warm pages past the ceiling, stopping at the floor. Callers hold mu_.
+    uint64_t trim_warm_locked() {
+        uint64_t n = 0;
+        while (!warm_.empty() && warm_.size() * gran_ > warm_ceiling_ && owned_ > floor_) {
+            src_.release(warm_.front().handle);
+            warm_.pop_front();
+            --owned_;
+            ++n;
+        }
+        return n;
+    }
     void drop() {
         for (const unsigned long long p : free_) src_.release(p);
+        for (const WarmPage& w : warm_) src_.release(w.handle);
         free_.clear();
+        warm_.clear();
     }
     mutable std::mutex mu_;   // a prompt read on a worker thread maps beside the serving thread
     std::vector<unsigned long long> free_;
+    std::deque<WarmPage> warm_;
     PageSource src_;
-    uint64_t gran_ = 0, owned_ = 0;
+    uint64_t gran_ = 0, owned_ = 0, tick_ = 0, warm_ceiling_ = 0;
     std::atomic<uint64_t> floor_{0};
     std::atomic<bool> open_{false};
 };

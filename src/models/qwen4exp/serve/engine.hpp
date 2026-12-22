@@ -674,6 +674,10 @@ private:
     /// Whether an idle conversation that leaves VRAM gives the side's card memory back. With a floor held and no page
     /// out above it, its cells go back to the floor: the card gets nothing.
     bool park_frees_vram(int side) const;
+    /// The pages a conversation gave back above the floor and the reservoir kept warm (--kv-warm-mib, kv.cpp): they hold
+    /// device memory the expert cache could have. Called from room_take beside a regrow, when a side's cache is below its
+    /// size, they go back to the driver and the regrow takes the room they give.
+    void kv_warm_trim();
     uint64_t row_hash(int c, int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (solo.cpp)
