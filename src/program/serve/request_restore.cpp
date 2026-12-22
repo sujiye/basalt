@@ -224,7 +224,22 @@ Flow Request::restore() {
     // RAM guard's wait below (the read takes RAM)
     on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
                        : basalt::core::ConversationStore::Match{};
-    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    // The block index (--kv-block-index-mib): a running state held at an absolute multiple of the block stride, so a
+    // prompt that shares a long start with a conversation a slot still holds resumes at that boundary instead of falling
+    // to the slot's root. Servable only from the slot the state names, which is checked here and again inside the slot
+    // block below - slot_source is cleared at :377 when the RAM tier builds `incoming`.
+    if (runtime_.blocks.enabled())
+        indexed = runtime_.blocks.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+    const auto indexed_ok = [&]() {
+        if (indexed.tokens < 1 || slot_source < 0 || indexed.slot != slot_source || slot_source >= (int) runtime_.bs.size())
+            return false;
+        const BSlot& src = runtime_.bs[(size_t) slot_source];
+        return src.cvec == want_cvec && indexed.tokens <= (int64_t) src.ids.size() &&
+               basalt::core::conversation_ids_equal(src.ids.data(), (size_t) indexed.tokens, ids32.data()) &&
+               runtime_.imgs_below(runtime_.req_imgs, indexed.tokens) == runtime_.imgs_below(src.imgs, indexed.tokens) &&
+               runtime_.slot_copy_possible(slot_source, indexed.tokens);
+    };
+    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens, indexed_ok() ? indexed.tokens : 0});
     const bool will_copy_slot = slot_source >= 0 && !from_disk && parked.tokens <= std::max(resume, slot_tokens);
     if (!room_admitted_ && !will_copy_slot) {
         if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
@@ -400,6 +415,7 @@ Flow Request::restore() {
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
         bool held = true;
+        const ConvCheckpoint* found_ck = slot_ck;   // the checkpoint the re-find below settled on, for the index's fallback
         if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
             const std::vector<ConvCheckpoint>& chain = slot_chain != nullptr ? *slot_chain : runtime_.bs[(size_t) slot_source].checks;
             const auto ck = std::find_if(chain.begin(), chain.end(), [&](const ConvCheckpoint& c) {
@@ -407,12 +423,31 @@ Flow Request::restore() {
             });
             held = ck != chain.end();
             slot_ck = held ? &*ck : nullptr;
+            found_ck = slot_ck;
             if (!held) runtime_.err = "its checkpoint is gone";
         }
         const BSlot& source = runtime_.bs[(size_t) slot_source];
         const bool copied_tail = held && slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
                       idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
-        if (!held || !runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
+        // The block index beats the slot's own match when it holds a state further along the same prefix: the cells are
+        // copied to that boundary and the state is mounted from the index, not from a chain checkpoint. If either fails
+        // the slot's own match is taken instead - the index must not destroy the match it was riding.
+        bool index_copy = indexed_ok() && indexed.tokens > slot_tokens;
+        if (index_copy) { slot_ck = nullptr; slot_tokens = indexed.tokens; }
+        bool ok;
+        if (index_copy) {
+            ok = runtime_.copy_cells_to(slot_source, indexed.tokens, runtime_.err) &&
+                 checkpoint_mount(MountedState{indexed.state, indexed.tokens, indexed.key, indexed.epoch});
+            if (!ok) {
+                index_copy = false;
+                slot_ck = found_ck;   // the re-found one, not the pointer taken before it: the chain can move
+                slot_tokens = found_ck != nullptr ? (int64_t) found_ck->ids.size() : (int64_t) source.ids.size();
+                ok = held && runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err);
+            }
+        } else {
+            ok = held && runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err);
+        }
+        if (!ok) {
             // the main session may be half written: read this prompt from the start
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
                          slot_source, runtime_.err.c_str());
@@ -428,7 +463,9 @@ Flow Request::restore() {
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
             // a read that gave way, the same request again (into its own slot): on with it - its segments and
             // checkpoints as if it had not stopped
-            if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
+            // An indexed hit holds only the boundary's prefix, not the slot's whole conversation, so a read that gave
+            // way is not the same read and its partial state is not this request's to take on.
+            if (!index_copy && slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
                 for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
@@ -451,23 +488,30 @@ Flow Request::restore() {
                     runtime_.checks.back().used = ++runtime_.check_clock;
                 }
             }
-            if (slot_ck != nullptr) {
+            // The session holds what the copy delivered. An indexed hit delivered the boundary's prefix, so `live` is
+            // that prefix of this prompt and not the slot's conversation - `live.size()` stays equal to `resume`, which
+            // every later consumer assumes (request_finish.cpp, the suffix drafter).
+            if (index_copy) {
+                runtime_.live.assign(ids32.begin(), ids32.begin() + (size_t) indexed.tokens);
+            } else if (slot_ck != nullptr) {
                 runtime_.live = slot_ck->ids;
                 runtime_.checks.push_back(*slot_ck);   // the main session's chain has it now
                 runtime_.checks.back().used = ++runtime_.check_clock;
             } else {
                 runtime_.live = runtime_.bs[(size_t) slot_source].ids;
             }
-            if (copied_tail) {
+            if (copied_tail && !index_copy) {
                 runtime_.live = source.ids;
                 slot_tokens = (int64_t) source.ids.size();
             }
-            runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
+            runtime_.live_imgs = index_copy ? runtime_.imgs_below(runtime_.req_imgs, indexed.tokens)
+                                 : (slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs);
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
                          "%.1f ms", slot_source, (long long) slot_tokens,
-                         slot_ck != nullptr && !copied_tail ? "its turn checkpoint" : "all it holds",
+                         index_copy ? "a block index boundary"
+                         : slot_ck != nullptr && !copied_tail ? "its turn checkpoint" : "all it holds",
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }
@@ -538,7 +582,11 @@ Flow Request::restore() {
         ConvCheckpoint* c = nullptr;
         for (ConvCheckpoint& k : runtime_.checks) if ((int64_t) k.ids.size() == resume) c = &k;
         if (c != nullptr) c->used = ++runtime_.check_clock;   // mounting through it is the use LRU counts
-        if (c == nullptr || !checkpoint_mount(*c)) {
+        // `c` outlives the call, so a no-op deleter over it is safe here - unlike the block index's, whose state is
+        // moved into a shared_ptr by block_checkpoint (session_write.cpp).
+        if (c == nullptr || !checkpoint_mount(MountedState{std::shared_ptr<const basalt::core::CheckpointBytes>(
+                                                  &c->state_a, [] (const basalt::core::CheckpointBytes*) {}),
+                                              (int64_t) c->ids.size(), 0, 0})) {
             // Nothing mounts at the resume point: no checkpoint was taken at that extent - which is what a match that
             // leaves the conversation it matched part-way (a shared-start one, or a client that rewrote its own
             // history) resumes at - or the pool recycled the checkpoint and its bytes are gone.  The request then

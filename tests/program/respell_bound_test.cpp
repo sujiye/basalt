@@ -63,7 +63,7 @@ struct TestRequest final : Request {
     Flow set_sampling() override { return Flow::proceed; }
     Flow read_to(int64_t) override { return Flow::proceed; }
     bool release_room() override { return true; }
-    bool checkpoint_mount(const ConvCheckpoint&) override { return true; }
+    bool checkpoint_mount(const MountedState&) override { return true; }
 };
 
 // The request as restore() leaves it before the respell: the prompt in both views, its own current ids.

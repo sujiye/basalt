@@ -61,7 +61,9 @@ Flow Request::complete() {
     // slot keeps them, rather than holding those checkpoints with an invalid live conversation (which no park moves out).
     if (cancelled && yielded_at < 0 && runtime_.o.prompt_cache > 0) {
         if (const ConvCheckpoint* c = stopped_prompt_checkpoint(runtime_.checks)) {
-            if (!checkpoint_mount(*c)) {
+            if (!checkpoint_mount(MountedState{std::shared_ptr<const basalt::core::CheckpointBytes>(
+                                      &c->state_a, [] (const basalt::core::CheckpointBytes*) {}),
+                                               (int64_t) c->ids.size(), 0, 0})) {
                 basalt::log::warn("basalt serve", "restoring a stopped prompt checkpoint failed (%s); the slot's prefix is dropped",
                                   runtime_.err.c_str());
                 runtime_.err.clear();

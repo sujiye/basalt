@@ -9,6 +9,7 @@
 #include "idle_expiry.hpp"
 #include "park_route.hpp"
 #include "stay_awake_sync.hpp"
+#include "basalt/core/block_index.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -188,6 +189,9 @@ public:
                        uint64_t snapshot_bytes, bool shed = false);
     virtual bool park_current(size_t held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
+    /// The cells of slot `b` up to `pos`, with NO running state: the caller mounts one of its own afterwards (the block
+    /// index's, which is not a chain checkpoint). False by default - a model without an indexed path.
+    virtual bool copy_cells_to(int b, int64_t pos, std::string& e) { (void) b; (void) pos; (void) e; return false; }
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
@@ -348,6 +352,9 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
+    /// The block index's byte budget and its count cap, after a capture put a state in it. Its age rule is not here:
+    /// this is not called from a timer, so expire_idle_conversations runs that one (blocks.trim_idle).
+    void trim_block_index();
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
@@ -359,6 +366,13 @@ public:
     uint64_t check_clock{};
     bool cvec_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
+    /// The RAM block index (--kv-block-index-mib): a conversation's token prefix to the running state held at an
+    /// absolute block boundary of it. Closed unless the flag says so; see include/basalt/core/block_index.hpp.
+    basalt::core::BlockIndex blocks;
+    /// The block index's age deadline: --conversation-idle-seconds, 0 meaning never, exactly as it does for the VRAM
+    /// park (state.hpp, idle_expired_at). The settled thirty minutes therefore comes from the deployment setting that
+    /// flag, not from a fallback here that would mean one thing to the park and another to the index.
+    int index_idle_seconds() const { return o.conversation_idle_seconds; }
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;

@@ -318,6 +318,12 @@ if(BUILD_TESTING)
   # The tier and write cases do real file I/O. CI: 23 s on ubuntu-24.04, 27 s on windows-11-arm, and over the
   # two minutes this used to allow on the windows-2022 runner, which is the slowest of the three at new small files.
   set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 600)
+  # the RAM block index behind --kv-block-index-mib: keys, ownership, the epoch, the budget and the age rule
+  # (block_index.hpp, CPU only; key_of comes from the store's format translation unit)
+  add_executable(block_index_test tests/core/block_index_test.cpp)
+  target_link_libraries(block_index_test PRIVATE tiers)
+  basalt_cpu_test(NAME block_index_test COMMAND block_index_test)
+  set_tests_properties(block_index_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
   # The transfer-failure paths are reached by GNU ld's --wrap, which symbolizes the runtime calls. The Windows
   # linker has no equivalent, so that one program is not built here; the same source builds the ordinary snapshot
   # test above, which does port.

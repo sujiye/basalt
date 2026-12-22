@@ -248,6 +248,9 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     set_active(active);
     if (b >= 0) bs[(size_t) b].cached = false;
     else live_ok = false;
+    // The block index's records of this conversation: its cells left VRAM, so no slot can serve them any more. The
+    // solo session is slot 0's, which is what set_active above settled on.
+    blocks.drop_slot(b >= 0 ? b : 0);
     ids.clear();
     imgs.clear();
     cks.clear();
@@ -361,6 +364,11 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
 /// True when one left.
 bool SessionRuntime::expire_idle_conversations() {
     if (o.conversation_idle_seconds <= 0) return false;
+    // The block index's own age rule, on the same deadline and with the same 0-means-never (state.hpp,
+    // index_idle_seconds). A record whose slot has already left VRAM is gone by drop_slot; this is for one whose slot
+    // is still resident while its conversation has had no turn - the index must not outlive the conversations it
+    // names, whatever route their cells took out.
+    blocks.trim_idle(Clock::now(), index_idle_seconds());
     int left = 0;
     for (const auto& it : pool_idle(-1, true)) {
         const int b = it.second;

@@ -78,6 +78,11 @@ struct Options : CommonOptions {
     /// back to the driver, as without a reservoir. It saves the driver call, not the write - the bytes are zeroed again
     /// when they are backed - so it does not by itself raise the prefix-hit rate.
     int64_t kv_warm_mib = model::flag_default::kv_warm_mib;
+    /// --kv-block-index-mib: the MiB a RAM index of per-block running states may hold, so a request whose token prefix
+    /// matches another conversation's can resume at a block boundary of it instead of reading from the start. One state
+    /// per --prompt-cache-every block (about 63 MiB each), least used and oldest first out. 0: off, and the index is
+    /// never consulted. This is the same figure on both sides: the switch and the budget.
+    int64_t kv_block_index_mib = model::flag_default::kv_block_index_mib;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk

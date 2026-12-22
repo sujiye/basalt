@@ -37,6 +37,30 @@ struct PeriodicCheckpoint {
     void take(int64_t at) { next = at + every; }
 };
 
+/// The block index's stride (--kv-block-index-mib), and the extent whose state it takes.
+///
+/// WHY THE EXTENT IS THE CHUNK END, NOT A BOUNDARY BELOW IT. A GDN running state is recurrent and cannot be rewound,
+/// and `Engine::slot_running_state` (slots.cpp:585) takes `pos` only for the pictures in the head - the regions are the
+/// slot's state as it stands. So a state is only snapshottable at the position the read has reached, and one stored
+/// below that position would be the state of a LONGER prefix wearing a shorter label (session.cpp:647, slots.cpp:597).
+/// PeriodicCheckpoint above does not have this problem because it stores at `at` too.
+///
+/// WHAT IS ABSOLUTE THEN: the extent is a multiple of the stride in the CONVERSATION, so two reads that reach the same
+/// tokens from different offsets store the same key. PeriodicCheckpoint is read-relative (`next = at + every`), which
+/// makes its checkpoint lengths depend on where the read happened to stop.
+///
+/// `due(at, to)` returns that extent, or 0. Never at `to` itself: a root or turn checkpoint lands there when the part
+/// has one. A read whose chunks do not end on a multiple of the stride stores nothing - that is the cost of the
+/// extent having to be both the chunk end and a multiple.
+struct AbsoluteCheckpoint {
+    int64_t stride = 0;
+    AbsoluteCheckpoint() = default;
+    explicit AbsoluteCheckpoint(int64_t s) : stride(s) {}
+    int64_t due(int64_t at, int64_t to) const {
+        return stride > 0 && at > 0 && at < to && at % stride == 0 ? at : 0;
+    }
+};
+
 /// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
 inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
     if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);

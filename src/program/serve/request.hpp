@@ -5,6 +5,16 @@
 
 namespace basalt::program::serve {
 
+/// A running state and the extent it belongs to. `key` and `epoch` are non-zero when it came from the block index
+/// (--kv-block-index-mib) and the mount then checks the index still holds that exact state; zero for an ordinary
+/// chain checkpoint, which mounts exactly as before.
+struct MountedState {
+    std::shared_ptr<const basalt::core::CheckpointBytes> state;
+    int64_t pos{};
+    uint64_t key{};
+    uint64_t epoch{};
+};
+
 class Request {
 public:
     explicit Request(Runtime& runtime) : runtime_(runtime) {}
@@ -115,6 +125,9 @@ protected:
     int64_t in_tokens{};
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
+    /// The block index's match: a running state held at an absolute multiple of the block stride. Servable only while
+    /// the slot it names still holds those cells, which restore() checks against slot_source before taking it.
+    basalt::core::BlockMatch indexed{};
     bool from_disk{};
     bool room_admitted_{};
     Clock::time_point restore_t0{};
@@ -225,7 +238,7 @@ protected:
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
-    virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
+    virtual bool checkpoint_mount(const MountedState& s) = 0;
     virtual bool restore_begin() { return true; }
     virtual void slot_draft_out() {}
     virtual Flow slot_bind() { return Flow::proceed; }

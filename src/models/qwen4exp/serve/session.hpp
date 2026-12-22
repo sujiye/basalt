@@ -52,6 +52,7 @@ public:
     int prompt_fold_window() const override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int64_t periodic_checkpoint_every() const override { return e_.o.prompt_cache_every; }
+    int64_t block_index_mib() const override { return e_.o.kv_block_index_mib; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;

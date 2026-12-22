@@ -603,7 +603,7 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }  // namespace
 
 void Runtime::trim_check_pool() {
-    if (checks_read) return;
+    if (checks_read) return;   // write_beside is reading the checkpoints where they lie (state.hpp, checks_read)
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
@@ -628,6 +628,15 @@ void Runtime::trim_check_pool() {
         }
         ch.erase(ch.begin() + (std::ptrdiff_t) at);
     }
+}
+
+// The block index's byte budget and its count cap, after a capture put a state in it. The victim is the record with
+// the lowest lru; its age rule is NOT here, because this runs beside a capture and not from a timer -
+// expire_idle_conversations runs blocks.trim_idle, which commands.cpp reaches on the serve loop.
+void Runtime::trim_block_index() {
+    if (!blocks.enabled()) return;
+    ckd_finish();   // a state whose save is still in flight must not be freed under it
+    blocks.trim(basalt::core::kIndexMaxRecords);
 }
 
 void Runtime::trace_error_dump() {

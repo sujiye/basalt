@@ -230,8 +230,11 @@ bool SessionRequest::release_room() {
     return true;
 }
 
-bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
-    const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
+bool SessionRequest::checkpoint_mount(const MountedState& s) {
+    // An indexed state belongs to an entry that may have left the index or been replaced since the match. The size
+    // check inside restore_running_from is the gate on the session's carve and PLE history; it is not weakened.
+    if (s.key != 0 && !runtime_.blocks.holds(s.key, s.epoch)) return false;
+    const basalt::model::Result r = rt_.restore_running_from(*s.state, s.pos);
     if (!r.ok()) runtime_.err = r.message;
     return r.ok();
 }

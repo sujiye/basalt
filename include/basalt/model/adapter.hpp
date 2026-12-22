@@ -346,6 +346,9 @@ public:
     /// Also keep a checkpoint every this many freshly read prompt tokens, counted from where the read started (0: a
     /// prompt is checkpointed only at its root and at its last turn boundary).  The model's own figure.
     virtual int64_t periodic_checkpoint_every() const { return 0; }
+    /// The host-RAM budget for the block index (--kv-block-index-mib), in MiB: the running states it holds at absolute
+    /// block boundaries. 0: no index. Read once at start, beside the conversation cache.
+    virtual int64_t block_index_mib() const { return 0; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.

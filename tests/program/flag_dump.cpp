@@ -109,7 +109,7 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.peer_exclusive", o.peer_exclusive); put("qwen4exp.expert_profile_save", o.expert_profile_save); put("qwen4exp.expert_profile_save_min", o.expert_profile_save_min);
     put("qwen4exp.gpu_stages", o.gpu_stages); put("qwen4exp.stats", o.stats); put("qwen4exp.vram_elastic", o.vram_elastic);
     put("qwen4exp.vram_segment_mib", o.vram_segment_mib); put("qwen4exp.kv_protect_slots", o.kv_protect_slots);
-    put("qwen4exp.kv_warm_mib", o.kv_warm_mib);
+    put("qwen4exp.kv_warm_mib", o.kv_warm_mib); put("qwen4exp.kv_block_index_mib", o.kv_block_index_mib);
     put("qwen4exp.prefill_chunk", o.prefill_chunk); put("qwen4exp.prefill_auto", o.prefill_auto);
     put("qwen4exp.prefill_given", o.prefill_given); put("qwen4exp.prefill_auto_max", o.prefill_auto_max); put("qwen4exp.prefill_auto_fit", o.prefill_auto_fit);
     put("qwen4exp.prefill_until", o.prefill_until); put("qwen4exp.dump_final_r", o.dump_final_r); put("qwen4exp.relaxed_drafting", o.relaxed_drafting);

@@ -40,7 +40,8 @@ Flow SessionRequest::admit_room() {
 }
 
 // The most of this prompt that a conversation held here covers, as restore() will look for it: the session's own (or its
-// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones and the stored ones.
+// slot's) and its checkpoints, the other slots' where they can be copied, the parked ones, the stored ones, and the
+// block index's boundary states (--kv-block-index-mib).
 int64_t SessionRequest::held_tokens() {
     if (runtime_.o.prompt_cache <= 0) return 0;
     const bool cvec = cvec_wanted();
@@ -70,6 +71,11 @@ int64_t SessionRequest::held_tokens() {
     most = std::max(most, runtime_.conversations->best(ids32, runtime_.req_imgs, cvec).tokens);
     if (runtime_.disk.enabled())
         most = std::max(most, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, cvec).tokens);
+    // The block index: a state held at an absolute block boundary, which no stored length covers. An over-count is the
+    // safe direction here - it lets the refusal land after the restore has cost the conversation, where an
+    // under-count sends a spurious ERR and wastes the media round-trip. It does not change resume.
+    if (runtime_.blocks.enabled())
+        most = std::max(most, runtime_.blocks.best(ids32.data(), ids32.size(), runtime_.req_imgs, cvec).tokens);
     return most;
 }
 
@@ -291,13 +297,25 @@ Flow SessionRequest::read_to(int64_t to) {
     // the position is the chunk's end; a state that refuses is noted, not an error.  Both chunk paths ask: the
     // synchronized chunk (`!beside`) leaves the loop early and skips its progress and image code.
     PeriodicCheckpoint periodic(rt_.session().periodic_checkpoint_every());
+    // The block index takes a state at a chunk end that is itself a multiple of the stride, and the extent stored must
+    // be that end (prompt_parts.hpp: AbsoluteCheckpoint).
+    AbsoluteCheckpoint indexed_blocks(rt_.blocks.enabled() ? rt_.blocks.stride() : 0);
     const auto periodic_checkpoint = [&]() -> Flow {
-        if (!periodic.due(at, to)) return Flow::proceed;
-        if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids)) {
-            std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
-            return Flow::error;
+        if (periodic.due(at, to)) {
+            if (!rt_.checkpoint_at(at, ConvCheckpoint::kPeriodic, ids)) {
+                std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+            periodic.take(at);
         }
-        periodic.take(at);
+        // The block index takes a state at a chunk end that is itself a multiple of the stride: the extent stored must
+        // be the extent the state belongs to, so it cannot be a boundary below the read's end (prompt_parts.hpp).
+        if (const int64_t boundary = indexed_blocks.due(at, to)) {
+            if (!rt_.block_checkpoint(boundary, ids)) {
+                std::printf("ERR saving a block index state failed: %s\n", runtime_.err.c_str());
+                return Flow::error;
+            }
+        }
         return Flow::proceed;
     };
     while (at < to) {

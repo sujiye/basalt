@@ -437,6 +437,7 @@ bool SessionRuntime::park_untiered() {
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), bs.size());
+    blocks.drop_slot(0);   // the solo session is slot 0's; its cells left VRAM
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
@@ -460,6 +461,24 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos);
     if (r.ok()) r = restore_running_from(at->state_a, pos);
     if (!r.ok()) { e = r.message; return false; }
+    return true;
+}
+
+/// The cells of slot `b` up to `pos`, with NO running state: the caller mounts one of its own afterwards - the block
+/// index's, which is not a chain checkpoint (--kv-block-index-mib). The guard set is copy_from_slot's checkpoint
+/// branch's plus the length bound, so an actively decoding source copies here exactly as it does there.
+bool SessionRuntime::copy_cells_to(int b, int64_t pos, std::string& e) {
+    ckd_finish();
+    if (b < 0 || b >= (int) bs.size()) { e = "no slot holds those cells"; return false; }
+    const BSlot& src = bs[(size_t) b];
+    if (pos == 0 || pos > (int64_t) src.ids.size() || !slot_copy_possible(b, pos)) {
+        e = "the indexed prefix is no longer available";
+        return false;
+    }
+    if (const basalt::model::Result r = session().copy_cells_from(*sessions_[(size_t) b], pos); !r.ok()) {
+        e = r.message;
+        return false;
+    }
     return true;
 }
 
@@ -487,6 +506,55 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
         return true;
     }
     keep_check(std::move(c));
+    return true;
+}
+
+/// The running state at an absolute block boundary, into the block index (--kv-block-index-mib). NOT a chain
+/// checkpoint: it never enters runtime_.checks, a slot's chain or the solo book, so keep_check and trim_check_pool
+/// never see it and the chains' retention is untouched.
+///
+/// The index is the carrier: the state is registered in the call that captures it, and a second conversation over the
+/// same prefix finds the key already held and only joins its refs - N agents over one shared prefix pay one capture,
+/// not N.
+///
+/// `to` is a CHUNK END that is a multiple of the stride, and it must be: a GDN state cannot be rewound and
+/// Engine::slot_running_state takes `pos` only for the pictures in the head, so the regions are the slot's state as it
+/// stands (slots.cpp:585, session.cpp:647). Storing it under a shorter extent would put a longer prefix's state under a
+/// shorter label. AbsoluteCheckpoint (prompt_parts.hpp) is what makes that extent a multiple of the stride, so the key
+/// depends only on the tokens and not on where the read happened to stop.
+bool SessionRuntime::block_checkpoint(int64_t to, const std::vector<int64_t>& prompt) {
+    if (!blocks.enabled()) return true;
+    if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
+    // The cells must belong to a slot: an indexed hit is served by copying that slot's cells, and a record whose slot
+    // is gone cannot be served. No slot (the solo path, or --serve without --max-running) holds none to bind to.
+    const int slot = active_slot();
+    if (slot < 0 || slot >= (int) bs.size()) return true;
+    const BSlot& src = bs[(size_t) slot];
+    if (!src.cached && !src.active) return true;
+    ckd_finish();   // capture_check's precondition: nothing but this checkpoint's own part may be in flight
+    const bool cvec = cvec_cached;
+    const uint32_t rec = blocks.record_for(slot, cvec);
+    if (rec == 0) return true;
+    const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
+    const std::vector<ImgKey> imgs = imgs_below(req_imgs, to);
+    const uint64_t key = basalt::core::conversation_store_format::key_of(ids, imgs, cvec);
+    if (blocks.holds_key(key)) {   // another conversation already holds this prefix: its state is this one's
+        blocks.touch(rec);
+        return true;
+    }
+    ConvCheckpoint c;
+    if (!capture_check(session(), to, ConvCheckpoint::kBlock, ids.data(), imgs, c)) {
+        if (!state_refused) return false;
+        note_state_refused("a block index state", err);
+        err.clear();
+        return true;
+    }
+    // The save lands before the bytes leave this frame: the index may free or mount them at any time afterwards.
+    ckd_finish();
+    // A move, not a copy - the vector's move ctor steals the buffer for a stateless allocator (PooledAlloc has none).
+    blocks.put(rec, key, to, slot, cvec, std::make_shared<basalt::core::CheckpointBytes>(std::move(c.state_a)));
+    blocks.touch(rec);
+    trim_block_index();
     return true;
 }
 

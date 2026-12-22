@@ -615,6 +615,23 @@ int run_prompt_parts_test() {
         only[1].anchor = true;
         check(basalt::program::serve::slot_checkpoint_victim(only) == 1, "with nothing else left the anchor can go");
     }
+    {   // AbsoluteCheckpoint: the index takes a state at a chunk end that is itself a multiple of the stride
+        using basalt::program::serve::AbsoluteCheckpoint;
+        using basalt::program::serve::PeriodicCheckpoint;
+        AbsoluteCheckpoint off(0);
+        check(off.due(16384, 40000) == 0, "a zero stride takes no extent");
+        AbsoluteCheckpoint idx(16384);
+        check(idx.due(0, 40000) == 0, "extent 0 is not one");
+        check(idx.due(16383, 40000) == 0 && idx.due(16385, 40000) == 0,
+              "a chunk end off a multiple takes nothing");
+        check(idx.due(16384, 40000) == 16384, "a chunk end on a multiple is taken");
+        check(idx.due(32768, 40000) == 32768, "and the next one, wherever the read stands");
+        check(idx.due(16384, 16384) == 0, "never at the part's own end");
+        // PeriodicCheckpoint is read-relative, so its extents depend on where the read happened to stop
+        PeriodicCheckpoint rel(16384);
+        rel.take(40000);
+        check(rel.next == 56384, "PeriodicCheckpoint's next is the chunk end plus the stride, not a multiple");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

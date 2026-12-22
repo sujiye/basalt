@@ -60,6 +60,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::vram_segment_mib: o.vram_segment_mib = value.number; break;
     case Flag::kv_protect_slots: o.kv_protect_slots = (int) value.number; break;
     case Flag::kv_warm_mib: o.kv_warm_mib = value.number; break;
+    case Flag::kv_block_index_mib: o.kv_block_index_mib = value.number; break;
     case Flag::prefill_until: o.prefill_until = value.number; break;
     case Flag::dump_final_r: o.dump_final_r = text; break;
     case Flag::spec_corrupt: o.spec_corrupt = (int) value.number; break;
