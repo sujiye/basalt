@@ -743,6 +743,9 @@ private:
     bool drop_shared_slot(int b, std::string& e);
     bool zero_slot(int b, std::string& e, int64_t keep_cells = -1);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
+    int64_t slot_kv_held(int b);   ///< the cells every stage of slot b holds: the least one backs (-1: none)
+    int64_t slot_kv_reback(int b, int64_t cells_before, int64_t positions) const;   ///< positions to back again after a release
+    void note_slot_kv_back(int b, int64_t positions);   ///< the positions the slot's session asked to back (Session::kv_back)
     void slot_kv_trim(int b, int64_t positions);
     void trims_due_apply();
     void room_take();
@@ -796,6 +799,9 @@ private:
     /// per slot: the positions a trim refused while a prompt's loan was out keeps (-1: none); applied once the loan is
     /// back, dropped when the slot backs cells again
     std::vector<int64_t> trim_due_;
+    /// per slot: the positions its session last asked to back (`Session::kv_back`: admission's prompt and window, a
+    /// window's growth, -1: none yet); a release of the slot's cells backs them again at most as far as these
+    std::vector<int64_t> slot_back_want_;
     bool give_back_due_ = false;   ///< chain B's give-back waits for round_begin (a window of it was not kept)
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};

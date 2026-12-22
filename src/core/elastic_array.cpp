@@ -311,6 +311,10 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
         dst = std::move(prev);
         return vmm::set_access(base_ + dst.off, gran_, dst.read_only);
     };
+    // Extents already mapping the source's page only change access: the range set_access below marks them read-only
+    // with the rest of the prefix, and rollback gives them write access back.
+    std::vector<size_t> dst_kept_writable;
+    bool dst_ro = false;
     const auto rollback = [&] {
         for (auto it = modified.rbegin(); it != modified.rend(); ++it) {
             Extent& dst = extents_[it->idx];
@@ -322,6 +326,9 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
             if (it->was_new) extents_.pop_back();
             else if (!restore(dst, it->prev)) unusable_ = true;
         }
+        if (dst_ro)
+            for (const size_t i : dst_kept_writable)
+                if (!vmm::set_access(base_ + (uint64_t) i * gran_, gran_, false)) { unusable_ = true; break; }
         if (extents_.empty()) reservoir_ = prev_reservoir;
         recompute_read_only_end();
     };
@@ -332,7 +339,10 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
         if (i < extents_.size()) {
             Extent& de = extents_[i];
             if (de.page == se.page) {
-                if (!de.read_only) dst_need_ro = true;
+                if (!de.read_only) {
+                    dst_need_ro = true;
+                    dst_kept_writable.push_back(i);
+                }
                 continue;
             }
             if (!vmm::unmap_only(base_ + off, gran_)) {
@@ -362,10 +372,13 @@ uint64_t ElasticArray::share_prefix_from(ElasticArray& src, uint64_t prefix_byte
             dst_need_ro = true;
         }
     }
-    if (dst_need_ro && !vmm::set_access(base_, share_bytes, true)) {
-        rollback();
-        err = "cannot mark shared destination pages read-only";
-        return 0;
+    if (dst_need_ro) {
+        if (!vmm::set_access(base_, share_bytes, true)) {
+            rollback();
+            err = "cannot mark shared destination pages read-only";
+            return 0;
+        }
+        dst_ro = true;
     }
     bool src_need_ro = false;
     for (size_t i = 0; i < share_pages; ++i)

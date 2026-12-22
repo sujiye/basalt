@@ -24,6 +24,15 @@ inline int64_t cells_for_positions(int64_t positions, int64_t max_cells, int seg
     return std::min<int64_t>(positions + 2 * seg + 64, max_cells);
 }
 
+/// The positions to back a slot again after releasing its cells (a shared prefix dropped, a privatize tail trim): the
+/// cells it held before the release (`cells_before`), no more than its request asked to back (`want`; < 0 when unknown)
+/// and `window_cells` over `positions` at the least (`cells_for_positions`' guard).
+inline int64_t reback_positions(int64_t cells_before, int64_t want, int64_t positions, int64_t window_cells) {
+    if (cells_before <= 0) return positions;
+    const int64_t cells = want >= 0 ? std::min<int64_t>(cells_before, want + window_cells) : cells_before;
+    return std::max<int64_t>(positions, cells - window_cells);
+}
+
 /// The cells a position's step takes beyond it when a request grows: a slot's smaller step, or the solo session's.
 inline int64_t kv_grow_cells(int batch) { return batch > 0 ? 4096 : 16384; }
 

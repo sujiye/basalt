@@ -93,6 +93,8 @@ bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) 
         kv_short = false;
         return false;
     }
+    const int64_t held = trim_tail ? slot_kv_held(b) : -1;   // the cells a tail trim releases, backed again below
+    bool trimmed = false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         if (!basalt::core::session_kv_needs_privatize(u, pos)) continue;
@@ -101,7 +103,10 @@ bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) 
             const int64_t keep = cells_needed(u, pos);
             if (basalt::core::session_kv_cells(u) > keep) {
                 std::string te;
-                if (basalt::core::session_kv_unmap(u, keep, te)) regrow_due_ = true;
+                if (basalt::core::session_kv_unmap(u, keep, te)) {
+                    trimmed = true;
+                    regrow_due_ = true;
+                }
             }
         }
         const uint64_t need = basalt::core::session_kv_privatize_bytes(u, pos);
@@ -115,6 +120,14 @@ bool Engine::privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail) 
             return false;
         }
         if (need > 0 && kv_floor > 0) kv_ceiling_note();
+    }
+    if (trimmed) {
+        // The trimmed tail comes back as private pages: the request's read and windows go on past `pos`, to the room
+        // the slot was admitted for, not only to where this restore stands.
+        if (const Result r = slot_kv_back(b, slot_kv_reback(b, held, pos)); !r.ok()) {
+            e = r.message;
+            return false;
+        }
     }
     kv_short = prior_short;
     return true;
@@ -148,9 +161,12 @@ bool Engine::zero_slot(int b, std::string& e, int64_t keep_cells) {
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
     if (had_shared) {
+        // drop_shared_slot unmaps the slot's whole backing, admission's prompt-wide cells included: back again what it
+        // held before (at most what this request asked to back) and at least the cells the read starting now needs.
+        const int64_t held = slot_kv_held(b);
         if (!drop_shared_slot(b, e)) return false;
         if (kv_floor > 0) {
-            const int64_t need = keep_cells > 0 ? keep_cells : 0;
+            const int64_t need = slot_kv_reback(b, held, keep_cells > 0 ? keep_cells : 0);
             if (const Result r = slot_kv_back(b, need); !r.ok()) {
                 e = r.message;
                 return false;
@@ -220,6 +236,31 @@ int64_t Engine::slot_cells(const basalt::core::SessionState& u, int64_t position
     }
     const int64_t grown = std::min<int64_t>(std::max<int64_t>(2 * held, kKvGrowCells / 4), positions + kKvGrowCells);
     return std::min<int64_t>(std::max<int64_t>(cells_needed(u, positions), grown), u.max_cells);
+}
+
+// The cells every stage of slot `b` holds: the least one backs, -1 when it backs none.
+int64_t Engine::slot_kv_held(int b) {
+    int64_t c = -1;
+    for (size_t k = 0; k <= stages.size(); ++k) {
+        const int64_t h = basalt::core::session_kv_cells(stage_state(k, b));
+        if (h >= 0) c = c < 0 ? h : std::min(c, h);
+    }
+    return c;
+}
+
+// The positions to back slot `b` again after releasing its cells: what it held before, at most what its request
+// asked to back (`Session::kv_back`), and at least `positions` (what the caller needs backed now).
+int64_t Engine::slot_kv_reback(int b, int64_t cells_before, int64_t positions) const {
+    const int64_t want = b >= 0 && (size_t) b < slot_back_want_.size() ? slot_back_want_[(size_t) b] : -1;
+    return reback_positions(cells_before, want, positions, kKvWindowCells);
+}
+
+// A slot's session asks to back `positions` positions (admission's prompt and first window, a window's growth): a
+// release of the slot's cells backs them again no farther than this request asked.
+void Engine::note_slot_kv_back(int b, int64_t positions) {
+    if (b < 0) return;
+    if (slot_back_want_.size() <= (size_t) b) slot_back_want_.resize((size_t) b + 1, -1);
+    slot_back_want_[(size_t) b] = positions;
 }
 
 Result Engine::slot_kv_back(int b, int64_t positions) {
@@ -709,8 +750,9 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
+    const int64_t held = slot_kv_held(b);
     if (!drop_shared_slot(b, e)) return false;
-    if (const Result r = slot_kv_back(b, positions); !r.ok()) {   // the cells come in where the slot backs them
+    if (const Result r = slot_kv_back(b, slot_kv_reback(b, held, positions)); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
     }
@@ -756,6 +798,9 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
     solo_leave(e);
     if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
         return false;
+    // A stale read-only tail past the shared prefix makes share_prefix_from release the destination's backing
+    // (admission's included): what the slot held before comes back below.
+    const int64_t held = slot_kv_held(to);
     // Share complete immutable physical prefix granules read-only before backing the unshared tail so the destination
     // never allocates duplicate VRAM for the shared prefix (skipped in TP mode where rank 1 holds separate KV).
     for (size_t k = 0; !tp.active && k <= stages.size(); ++k) {
@@ -770,7 +815,7 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
         if (basalt::core::session_kv_mapped_bytes(t) < was_bytes && kv_floor > 0) regrow_due_ = true;
         if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0) basalt::core::slot_state_remap(t);
     }
-    if (const Result r = slot_kv_back(to, positions); !r.ok()) {   // the cells come in where the slot backs them
+    if (const Result r = slot_kv_back(to, slot_kv_reback(to, held, positions)); !r.ok()) {   // the cells come in where the slot backs them
         e = r.message;
         return false;
     }
@@ -831,8 +876,9 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
     basalt::core::SessionState& u = slot_state(b);
     const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
     if (shapes.size() != layers || kv.layers() != layers) { e = "cells of another layout"; return false; }
+    const int64_t held = slot_kv_held(b);
     if (!drop_shared_slot(b, e)) return false;
-    if (const Result r = slot_kv_back(b, positions); !r.ok()) {
+    if (const Result r = slot_kv_back(b, slot_kv_reback(b, held, positions)); !r.ok()) {
         e = r.message;
         return false;
     }

@@ -605,7 +605,10 @@ Result Session::set_logit_bias(const float* bias) {
 
 // ---- the cells and the running state
 
-Result Session::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }
+Result Session::kv_back(int64_t positions) {
+    e_.note_slot_kv_back(b_, positions);
+    return e_.slot_kv_back(b_, positions);
+}
 
 void Session::kv_trim(int64_t positions) {
     if (positions == 0) {
