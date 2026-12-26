@@ -246,11 +246,18 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     session().kv_trim(0);
     set_active(active);
-    if (b >= 0) bs[(size_t) b].cached = false;
-    else live_ok = false;
-    // The block index's records of this conversation: its cells left VRAM, so no slot can serve them any more. The
-    // solo session is slot 0's, which is what set_active above settled on.
-    blocks.drop_slot(b >= 0 ? b : 0);
+    // The proof goes with the cells on BOTH branches. With b >= 0 the cells trimmed are slot b's; with b < 0 this is
+    // the solo session and `active` was settled on slot 0 above (set_active(b >= 0 ? b : 0)), so the cells trimmed are
+    // slot 0's - and the else branch used to clear only `live_ok`, leaving bs[0] proved while its cells were gone.
+    // Nothing else clears it either: end_slot's drop_slot is reached only when `!cached`, and the `sl = BSlot{}`
+    // resets in request_finish.cpp are inside `if (cont)` / `if (in_slot && !in_batch)`, neither of which a solo
+    // request that does not continue in the batch takes.
+    if (b >= 0) { bs[(size_t) b].cached = false; bs[(size_t) b].cells_verified = 0; bs[(size_t) b].cells_owner_key = 0; }
+    else { live_ok = false; if (!bs.empty()) { bs[0].cells_verified = 0; bs[0].cells_owner_key = 0; } }
+    // The block index keeps this conversation's states (the solo session is slot 0's, which set_active above settled
+    // on): the cells left VRAM, so the index cannot serve them while the conversation is parked, but the states are
+    // page-locked here and a conversation that comes back to its slot can be served from them again. cells_verified
+    // and cells_owner_key go with the cells - they say what they hold and whose, and there is nothing left to hold.
     ids.clear();
     imgs.clear();
     cks.clear();

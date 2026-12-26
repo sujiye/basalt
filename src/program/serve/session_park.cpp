@@ -174,7 +174,9 @@ bool SessionRuntime::park_idle_slot(int b) {
             }
             bytes = image.bytes();
             conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
-            blocks.drop_slot(b >= 0 ? b : 0);   // the cells left VRAM: the block index cannot serve them any more
+            // The block index keeps this conversation's states: the cells left VRAM, so slot_copy_possible refuses
+            // them while the conversation is parked, but the states are page-locked here and a conversation that comes
+            // back to its slot can be served from them again. The budget and the idle trim bound what is kept.
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
             // the park's evictions and sheds freed host memory the allocator holds; hand it to the OS once
@@ -240,9 +242,16 @@ bool SessionRuntime::park_idle_slot(int b) {
         return false;
     }
 
-    if (b >= 0) bs[(size_t) b].cached = false;
-    else if (solo_out != nullptr) solo_out->live_ok = false;
-    else live_ok = false;
+    // The proof goes with the cells on BOTH branches. With b >= 0 the cells trimmed below are slot b's; with b < 0
+    // this is the solo session and the active slot was settled on 0 above (set_active(b >= 0 ? b : 0)), so the cells
+    // trim_kv releases are slot 0's - and the else branches used to touch only `live_ok`, leaving bs[0] proved while
+    // its cells were gone. `ids`/`imgs`/`cks` above alias the solo book, never bs[0].*, so they clear nothing there.
+    if (b >= 0) { bs[(size_t) b].cached = false; bs[(size_t) b].cells_verified = 0; bs[(size_t) b].cells_owner_key = 0; }
+    else {
+        if (solo_out != nullptr) solo_out->live_ok = false;
+        else live_ok = false;
+        if (!bs.empty()) { bs[0].cells_verified = 0; bs[0].cells_owner_key = 0; }
+    }
     ids.clear();
     imgs.clear();
     cks.clear();

@@ -226,19 +226,85 @@ Flow Request::restore() {
                        : basalt::core::ConversationStore::Match{};
     // The block index (--kv-block-index-mib): a running state held at an absolute multiple of the block stride, so a
     // prompt that shares a long start with a conversation a slot still holds resumes at that boundary instead of falling
-    // to the slot's root. Servable only from the slot the state names, which is checked here and again inside the slot
-    // block below - slot_source is cleared at :377 when the RAM tier builds `incoming`.
+    // to the slot's root. Servable from the slot the state names, whichever slot slot_start picked; `indexed_ok()` below
+    // checks that slot, and the binding below makes it this request's source.
     if (runtime_.blocks.enabled())
         indexed = runtime_.blocks.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec);
+    // The index names the slot that holds its cells, so it does not need slot_start to have picked that slot: the
+    // prefix is verified by the key best() hashed out of this prompt's own tokens, and the slot only has to be one
+    // that can hand its cells over. Tying the index to slot_source meant a request the RAM tier served, or one whose
+    // matching slot was skipped, could never use it.
     const auto indexed_ok = [&]() {
-        if (indexed.tokens < 1 || slot_source < 0 || indexed.slot != slot_source || slot_source >= (int) runtime_.bs.size())
-            return false;
-        const BSlot& src = runtime_.bs[(size_t) slot_source];
-        return src.cvec == want_cvec && indexed.tokens <= (int64_t) src.ids.size() &&
+        if (indexed.tokens < 1 || indexed.slot < 0 || indexed.slot >= (int) runtime_.bs.size()) return false;
+        const BSlot& src = runtime_.bs[(size_t) indexed.slot];
+        if (src.cvec != want_cvec) return false;
+        // Two ways the named slot can hold these cells. Its own conversation: `ids` are it and match. Or its cells were
+        // proved to hold this extent without `ids` saying so, which is the case the index exists for - a read still
+        // filling the slot leaves `ids` the conversation it served before (block_checkpoint sets cells_verified out of
+        // the read), and a parked conversation clears `ids` while its states stay held (session_park.cpp). The key
+        // best() matched is hashed out of this prompt's own tokens, so the prefix content is already verified; the
+        // slot only has to be one that can hand its cells over.
+        const bool by_ids = indexed.tokens <= (int64_t) src.ids.size() &&
                basalt::core::conversation_ids_equal(src.ids.data(), (size_t) indexed.tokens, ids32.data()) &&
-               runtime_.imgs_below(runtime_.req_imgs, indexed.tokens) == runtime_.imgs_below(src.imgs, indexed.tokens) &&
-               runtime_.slot_copy_possible(slot_source, indexed.tokens);
+               runtime_.imgs_below(runtime_.req_imgs, indexed.tokens) == runtime_.imgs_below(src.imgs, indexed.tokens);
+        // A slot copies no cells into itself (can_copy_cells_from, session.cpp:743: f->b_ != b_), so slot_copy_possible
+        // is false for the slot this request is already running in however good the match is. There is nothing to copy
+        // there - the cells are in session() - so that slot is qualified by the same proof as any other, and
+        // copy_cells_to (session_write.cpp) mounts over what is already in place instead of copying.
+        // The proof must name a conversation this prompt agrees with, not merely an extent that once reached this far.
+        // cells_verified alone cannot: the index keeps one record per (slot, cvec) accumulating a key from every
+        // conversation that has read into the slot, and a park no longer drops it, so two conversations diverging
+        // through this slot would let the later one's extent certify the earlier one's boundary and mount the wrong
+        // K/V with nothing to show it. cells_owner_key is the key of the proved conversation's tokens over the whole
+        // proved extent; re-hashing THIS prompt over that same extent and comparing says whether these cells hold this
+        // prompt's prefix as far as they are proved, which is exactly what serving the boundary needs. A prompt shorter
+        // than the proved extent cannot be checked, so it is refused - conservative, and the read filling the slot is
+        // the one that sets the proof, so it is not the common case.
+        // The proof covers [0, proved_to) only, so the boundary must fall inside it: agreeing over the proved extent
+        // says nothing about a token past it.
+        const int64_t proved_to = src.cells_verified;
+        const bool owner_matches = indexed.tokens <= proved_to && proved_to >= 1 &&
+               proved_to <= (int64_t) ids32.size() &&
+               basalt::core::conversation_store_format::key_of(
+                   ids32.data(), (size_t) proved_to, runtime_.imgs_below(runtime_.req_imgs, proved_to), want_cvec)
+                   == src.cells_owner_key;
+        const bool in_place = own_slot >= 0 && own_slot == indexed.slot;
+        return (by_ids || owner_matches) &&
+               (in_place || runtime_.slot_copy_possible(indexed.slot, indexed.tokens));
     };
+    // Bind the request to the slot the index names when its boundary beats every other match, the RAM tier's included.
+    // That is the case the index exists for - a conversation whose own slots were skipped, or whose cells parked - and
+    // without it the index is only a tie-breaker between two slots that already agreed. Binding here, before the tiered
+    // matches are taken below, means the RAM tier's image is never taken, so it cannot overwrite the boundary.
+    const int64_t slot_match = std::max(resume, slot_tokens);
+    if (runtime_.blocks.enabled() && indexed_ok() && indexed.tokens > std::max(slot_match, parked.tokens)) {
+        slot_source = indexed.slot;
+        slot_tokens = indexed.tokens;
+        slot_ck = nullptr;
+        slot_chain = nullptr;
+    } else if (runtime_.blocks.enabled() && indexed.tokens > 0 && runtime_.bound_index_reported_ != indexed.epoch) {
+        // The index matched, and this request did not take it. Which condition stopped it is not visible anywhere else:
+        // the lines inside the slot block below only run when slot_source is already set, and a request that binds
+        // nothing leaves no trace at all. Reported once per boundary (indexed.epoch), so a run's own traffic is legible.
+        runtime_.bound_index_reported_ = indexed.epoch;
+        const BSlot& src = runtime_.bs[(size_t) indexed.slot];
+        // Which condition in can_copy_cells_from (session.cpp:741-745) stopped it. The first is not a refusal at all -
+        // a slot copies no cells into itself, and when the index names the slot this request is already running in the
+        // cells are where they are needed - so it is reported apart from the others.
+        // The cvec case is named too: indexed_ok fails on src.cvec != want_cvec above, and best() filters the RECORD's
+        // cvec rather than BSlot::cvec, so a batch slot that last served a conversation under the other control vector
+        // would otherwise be reported as a copy refusal while its cells were perfectly copyable.
+        const char* why = own_slot == indexed.slot ? "its own slot"
+                        : src.swapped ? "the slot is swapped out"
+                        : !src.cached && !src.active ? "the slot holds no cells"
+                        : src.cvec != want_cvec ? "its cells were read under another control vector"
+                        : "the slot's cells cannot be copied";
+        basalt::log::info("basalt serve",
+                          "block index: %lld cells at slot %d not taken (its own match %lld, the tier's %lld; "
+                          "cells %s, copy %s)",
+                          (long long) indexed.tokens, indexed.slot, (long long) slot_match, (long long) parked.tokens,
+                          src.cells_verified >= indexed.tokens ? "proved to this extent" : "unproved", why);
+    }
     from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens, indexed_ok() ? indexed.tokens : 0});
     const bool will_copy_slot = slot_source >= 0 && !from_disk && parked.tokens <= std::max(resume, slot_tokens);
     if (!room_admitted_ && !will_copy_slot) {
@@ -431,8 +497,18 @@ Flow Request::restore() {
                       idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
         // The block index beats the slot's own match when it holds a state further along the same prefix: the cells are
         // copied to that boundary and the state is mounted from the index, not from a chain checkpoint. If either fails
-        // the slot's own match is taken instead - the index must not destroy the match it was riding.
-        bool index_copy = indexed_ok() && indexed.tokens > slot_tokens;
+        // the slot's own match is taken instead - the index must not destroy the match it was riding. `slot_match` is
+        // the match before the binding above moved slot_tokens to the index's boundary.
+        if (runtime_.blocks.enabled() && indexed.tokens > 0) {
+            if (!indexed_ok()) {
+                basalt::log::info("basalt serve", "block index: its state does not qualify (slot %d, %lld cells)",
+                                 indexed.slot, (long long) indexed.tokens);
+            } else if (indexed.tokens <= slot_match) {
+                basalt::log::info("basalt serve", "block index: the slot's own match is longer (%lld vs %lld cells, slot %d)",
+                                 (long long) slot_match, (long long) indexed.tokens, indexed.slot);
+            }
+        }
+        bool index_copy = indexed_ok() && indexed.tokens > slot_match;
         if (index_copy) { slot_ck = nullptr; slot_tokens = indexed.tokens; }
         bool ok;
         if (index_copy) {
@@ -524,6 +600,26 @@ Flow Request::restore() {
     if (restore_t0.time_since_epoch().count() == 0) restore_t0 = Clock::now();
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
+        // A parked conversation came back into this slot: its cells are in VRAM again, up to what the image held. The
+        // index keeps that conversation's states across the park - the park exits no longer drop the slot's record -
+        // so the boundary it names is servable from these cells. `ids` cannot say so: it still names the conversation
+        // this slot served before, and a parked conversation cleared it (session_park.cpp, session_pool.cpp). Only the
+        // extent the index already matched is claimed, and only when the index names this slot: the image can hold more
+        // than that, and the record's keys were taken out of the conversation the index describes. What this marks is
+        // for the requests that share this conversation's prefix while it sits here - the ones a read in another slot
+        // cannot reach. The next request to read into this slot clears it (end_partial above, request_restore.cpp:153).
+        //
+        // The bound is `in_tokens`, the image's own extent - NOT runtime_.live.size(). restore_image() (above) puts the
+        // cells, state and history into the session but never assigns runtime_.live; that happens 6 and 23 lines below
+        // (:607, :624). On the in_slot path runtime_.live was cleared at :137, so measuring it read 0 and the mark
+        // never fired - exactly the parked-conversation window this exists for. On the solo path it still held the
+        // PREVIOUS conversation, so it could pass on a length unrelated to the image and claim cells the session does
+        // not hold. `in_tokens` is the extent the image actually restored (:221).
+        if (runtime_.blocks.enabled() && own_slot >= 0 && own_slot < (int) runtime_.bs.size() &&
+            indexed.slot == own_slot && indexed.tokens > 0 && in_tokens >= indexed.tokens) {
+            runtime_.bs[(size_t) own_slot].cells_verified = indexed.tokens;
+            runtime_.bs[(size_t) own_slot].cells_owner_key = indexed.key;
+        }
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to

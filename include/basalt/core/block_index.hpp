@@ -83,6 +83,12 @@ struct IndexStats {
     size_t records = 0, entries = 0;
     uint64_t bytes = 0, budget = 0;
     uint64_t hits = 0, refused = 0, dropped = 0;
+    /// How many boundaries were stored, and how many joined a state another conversation already held. `refused` is
+    /// `put()`'s own count: a capture the byte budget would not take, at block_index.hpp's overflow check inside put().
+    /// It is NOT the lookups `best()` passed over. `stored` and `joined` count the writes `put()` and the join branch
+    /// of the capture path made. They are separate because a run that stores nothing and a run whose states are all
+    /// shared look alike in `hits` alone.
+    uint64_t stored = 0, joined = 0;
 };
 
 /// A content-addressed map from a conversation's token prefix to the running state at each of its block boundaries.
@@ -114,6 +120,12 @@ public:
     uint64_t bytes() const { return bytes_; }
     size_t records() const { return records_.size(); }
     size_t entries() const { return by_key_.size(); }
+
+    /// Counted by the capture path, so a run can be told apart from one that stored nothing. See IndexStats.
+    uint64_t stored() const { return stored_; }
+    uint64_t joined() const { return joined_; }
+    void note_stored() { ++stored_; }
+    void note_joined() { ++joined_; }
 
     /// Reserves `want` blocks of `per_state` bytes for the states, page-locked through the checkpoint pin. False when
     /// the OS refused part or all: PooledAlloc then prefers a locked block, then a reserved piece, then a free one,
@@ -286,6 +298,8 @@ public:
         s.hits = hits_;
         s.refused = refused_;
         s.dropped = dropped_;
+        s.stored = stored_;
+        s.joined = joined_;
         return s;
     }
 
@@ -320,6 +334,8 @@ private:
     uint32_t next_id_ = 0;
     // mutable: best() is const and counts what it matched, which stats() reports
     mutable uint64_t hits_ = 0, refused_ = 0, dropped_ = 0;
+    // Counted by the capture path (SessionRuntime::block_checkpoint) through note_stored()/note_joined().
+    uint64_t stored_ = 0, joined_ = 0;
     std::vector<IndexRecord> records_;
     std::unordered_map<uint64_t, IndexBlock> by_key_;
 };

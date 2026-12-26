@@ -373,6 +373,10 @@ public:
     /// park (state.hpp, idle_expired_at). The settled thirty minutes therefore comes from the deployment setting that
     /// flag, not from a fallback here that would mean one thing to the park and another to the index.
     int index_idle_seconds() const { return o.conversation_idle_seconds; }
+    /// The epoch of the boundary the last "not taken" line reported (request_restore.cpp). The index reports its
+    /// occupancy and its stores, but a request that matched and took nothing left no trace at all, so which condition
+    /// stopped it could not be read out of a run. One line per stored state, not per request.
+    uint64_t bound_index_reported_ = 0;
     // Only the serve thread handles the live model and the recycle pool. The worker publishes storage in its job.
     std::shared_ptr<basalt::core::ConversationPrefault> park_prefault_;
     std::atomic<std::shared_ptr<basalt::core::ConversationPrefault>> park_prefault_job_;
@@ -531,6 +535,27 @@ public:
         // instead of reading its history again (see `slot_source` in the request path).
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
+        // How far the block index (--kv-block-index-mib) has proved this slot's cells hold the conversation its
+        // records name.  `ids` cannot say what the cells hold on two paths: while a prompt read is filling this slot
+        // `ids` is still the conversation it served before (it is set when the request ends, request_finish.cpp), and
+        // a parked conversation clears it (session_park.cpp, session_pool.cpp).  Both leave the cells in VRAM and the
+        // index's states held, so the boundary is servable - this is what says so.  It is written by block_checkpoint
+        // out of the read filling the slot, and by the restore of a parked conversation back into it, and cleared
+        // when the slot is reset (`sl = BSlot{}`), when drop_slot trims the cells, when a park releases them, and when
+        // a read that gave way is taken on (`end_partial`), so it never outlives what it described.
+        // request_restore.cpp's `indexed_ok()` reads it.
+        int64_t cells_verified = 0;
+        // WHICH conversation the proof above belongs to: the key of its tokens over the WHOLE proved extent, i.e.
+        // key_of(the cells' conversation, cells_verified).  An extent alone cannot name a conversation - the index keeps
+        // one record per (slot, cvec) accumulating a key from every conversation that has ever read into the slot, and
+        // a park no longer drops it, so an earlier conversation's boundary stays reachable after a later one has
+        // overwritten the cells.  Without this, two conversations diverging through this slot let the later one's
+        // extent certify the earlier one's boundary and mount the wrong K/V with nothing to show it.
+        // request_restore.cpp's `indexed_ok()` re-hashes THIS prompt over the same extent and compares: agreement there
+        // means these cells hold this prompt's prefix as far as they are proved, which is exactly what serving the
+        // boundary needs.  A prompt shorter than the proved extent cannot be checked and is refused.
+        // Same lifetime as `cells_verified`.
+        uint64_t cells_owner_key = 0;
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
@@ -556,6 +581,12 @@ public:
             partial_prompt.clear();
             partial_imgs.clear();
             partial_owner = 0;
+            // `ids` become this slot's conversation here, so the index no longer needs the proof to know what
+            // the cells hold - and the next request to read into this slot clears it anyway (request_restore.cpp:153,
+            // :175 call this at their start).  Clearing it here keeps it from outliving the read that set it.
+            // `cells_owner_key` goes with it: both describe the cells, and `by_ids` covers the boundary from here on.
+            cells_verified = 0;
+            cells_owner_key = 0;
         }
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there

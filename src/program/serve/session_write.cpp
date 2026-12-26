@@ -437,7 +437,12 @@ bool SessionRuntime::park_untiered() {
     image.recycle_segments = full_segments != 0;
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), bs.size());
-    blocks.drop_slot(0);   // the solo session is slot 0's; its cells left VRAM
+    // The block index keeps the solo session's states (slot 0's): the cells left VRAM, so the index cannot serve them
+    // while the conversation is parked, but they come back with it. cells_verified and cells_owner_key go with the
+    // cells - they say what they hold and whose, and there is nothing left to hold.
+    // NOTE: this function returns early when bs.size() != 1 (above), so on a --max-running > 1 box this line never
+    // runs; the solo park goes through session_park.cpp / session_pool.cpp, which clear it on both branches.
+    if (bs.size() == 1) { bs[0].cells_verified = 0; bs[0].cells_owner_key = 0; }
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
                       live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
@@ -471,7 +476,21 @@ bool SessionRuntime::copy_cells_to(int b, int64_t pos, std::string& e) {
     ckd_finish();
     if (b < 0 || b >= (int) bs.size()) { e = "no slot holds those cells"; return false; }
     const BSlot& src = bs[(size_t) b];
-    if (pos == 0 || pos > (int64_t) src.ids.size() || !slot_copy_possible(b, pos)) {
+    // The slot this request is already running in holds its cells in session() itself, and a slot copies no cells into
+    // itself (can_copy_cells_from, session.cpp:743), so slot_copy_possible is false for it. Nothing to copy: the caller
+    // proved the prefix (request_restore.cpp's indexed_ok, which accepts this slot on that proof alone) and the index's
+    // state mounts over what is already in place. `ids` is not a bound here either - while a read fills the slot it is
+    // still the conversation this slot served before, which is the case this branch exists for.
+    if (b == active_) {
+        if (pos < 1) { e = "the indexed prefix is empty"; return false; }
+        return true;
+    }
+    // `ids` bounds the copy only where nothing proved the cells. request_restore.cpp's indexed_ok accepts a source on
+    // the cells' proof alone - a read still filling this slot leaves `ids` the conversation it served before - so a
+    // source whose cells are proved to this extent but whose `ids` are shorter must copy here too, or indexed_ok says
+    // yes and this says no and the request falls back to reading its prompt from the start.
+    const bool proved = src.cells_verified >= pos;
+    if (pos == 0 || (!proved && pos > (int64_t) src.ids.size()) || !slot_copy_possible(b, pos)) {
         e = "the indexed prefix is no longer available";
         return false;
     }
@@ -522,29 +541,48 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
 /// stands (slots.cpp:585, session.cpp:647). Storing it under a shorter extent would put a longer prefix's state under a
 /// shorter label. AbsoluteCheckpoint (prompt_parts.hpp) is what makes that extent a multiple of the stride, so the key
 /// depends only on the tokens and not on where the read happened to stop.
-bool SessionRuntime::block_checkpoint(int64_t to, const std::vector<int64_t>& prompt) {
-    if (!blocks.enabled()) return true;
-    if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) return true;
+bool SessionRuntime::block_checkpoint(int64_t to, const std::vector<int64_t>& prompt, int read_slot) {
+    // An index that stores nothing and one that is never asked look alike from outside, so a store, a join and a
+    // refusal each say where they happened. The skips say which condition stopped the capture: they hold at most once
+    // per boundary, and a boundary is a multiple of --prompt-cache-every, so the line is rare in a running engine.
+    const auto skip = [&](const char* why) {
+        basalt::log::info("basalt serve", "block index: no state at %lld cells (%s)", (long long) to, why);
+    };
+    if (!blocks.enabled()) { skip("the index is closed"); return true; }
+    if (o.prompt_cache <= 0 || to < 1 || session().running_bytes() == 0) { skip("nothing to checkpoint here"); return true; }
     // The cells must belong to a slot: an indexed hit is served by copying that slot's cells, and a record whose slot
-    // is gone cannot be served. No slot (the solo path, or --serve without --max-running) holds none to bind to.
-    const int slot = active_slot();
-    if (slot < 0 || slot >= (int) bs.size()) return true;
+    // is gone cannot be served. While this read runs, read_slot's cells are in VRAM even though neither `cached` nor
+    // `active` is set - both are set when the read ends or gives way (request_finish.cpp:234,
+    // session_request_read.cpp:586). read_slot names it on every path; active_slot() carries it only where slot_bind
+    // ran (request_restore.cpp:155).
+    const int slot = read_slot >= 0 ? read_slot : active_slot();
+    if (slot < 0 || slot >= (int) bs.size()) { skip("no slot to bind the cells to"); return true; }
     const BSlot& src = bs[(size_t) slot];
-    if (!src.cached && !src.active) return true;
+    if (!src.cached && !src.active && slot != read_slot) { skip("the slot holds no cells"); return true; }
     ckd_finish();   // capture_check's precondition: nothing but this checkpoint's own part may be in flight
     const bool cvec = cvec_cached;
     const uint32_t rec = blocks.record_for(slot, cvec);
-    if (rec == 0) return true;
+    if (rec == 0) { skip("the index has no record for this control vector"); return true; }
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
     const std::vector<ImgKey> imgs = imgs_below(req_imgs, to);
     const uint64_t key = basalt::core::conversation_store_format::key_of(ids, imgs, cvec);
     if (blocks.holds_key(key)) {   // another conversation already holds this prefix: its state is this one's
         blocks.touch(rec);
+        blocks.note_joined();
+        // The cells are this read's own up to `to` whether or not a state was made here - the other conversation holds
+        // the same prefix, so its key IS this prefix's key. Record the proof for the same reason as below.
+        if (to > bs[(size_t) slot].cells_verified) {
+            bs[(size_t) slot].cells_verified = to;
+            bs[(size_t) slot].cells_owner_key = key;
+        }
+        basalt::log::info("basalt serve", "block index: joined a state another conversation holds at %lld cells (slot %d)",
+                          (long long) to, slot);
         return true;
     }
     ConvCheckpoint c;
     if (!capture_check(session(), to, ConvCheckpoint::kBlock, ids.data(), imgs, c)) {
         if (!state_refused) return false;
+        basalt::log::warn("basalt serve", "block index: refused a state at %lld cells (slot %d)", (long long) to, slot);
         note_state_refused("a block index state", err);
         err.clear();
         return true;
@@ -552,7 +590,26 @@ bool SessionRuntime::block_checkpoint(int64_t to, const std::vector<int64_t>& pr
     // The save lands before the bytes leave this frame: the index may free or mount them at any time afterwards.
     ckd_finish();
     // A move, not a copy - the vector's move ctor steals the buffer for a stateless allocator (PooledAlloc has none).
-    blocks.put(rec, key, to, slot, cvec, std::make_shared<basalt::core::CheckpointBytes>(std::move(c.state_a)));
+    const uint32_t made = blocks.put(rec, key, to, slot, cvec,
+                                     std::make_shared<basalt::core::CheckpointBytes>(std::move(c.state_a)));
+    if (made == 0) {
+        basalt::log::warn("basalt serve", "block index: the index would not take a state at %lld cells (slot %d)",
+                          (long long) to, slot);
+    } else {
+        blocks.note_stored();
+        // What was just captured out of these cells proves they hold this prompt up to `to`.  Another conversation
+        // that shares the prefix asks the index for that boundary while this read is still filling the slot, and then
+        // `ids` is the conversation this slot served before - so this record, not `ids`, is what lets it be served.
+        // request_restore.cpp's `indexed_ok()` accepts it in place of the ids compare.  The KEY is recorded with the
+        // extent: the index keeps one record per (slot, cvec) accumulating a key from every conversation that has read
+        // into this slot, so an extent alone would let a later conversation's proof certify an earlier one's boundary.
+        // The key rides with the extent so the proof names a conversation, not just a distance.
+        if (to > bs[(size_t) slot].cells_verified) {
+            bs[(size_t) slot].cells_verified = to;
+            bs[(size_t) slot].cells_owner_key = key;
+        }
+        basalt::log::info("basalt serve", "block index: stored a state at %lld cells (slot %d)", (long long) to, slot);
+    }
     blocks.touch(rec);
     trim_block_index();
     return true;

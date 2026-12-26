@@ -153,7 +153,11 @@ public:
     /// The running state at a chunk end that is a multiple of the stride, into the block index
     /// (--kv-block-index-mib). Not a chain checkpoint: it never enters any chain, so the chains' retention never sees
     /// it. `to` must be the read's own end: a GDN state cannot be rewound (session_write.cpp, block_checkpoint).
-    bool block_checkpoint(int64_t to, const std::vector<int64_t>& prompt);
+    /// `read_slot` is the slot this read is filling, the choice slot_bind binds to (request_restore.cpp:114): its cells
+    /// are in VRAM while the read runs, and neither `cached` nor `active` says so yet. `active_slot()` carries that slot
+    /// only on the paths that bind one (request_restore.cpp:155); park code moves it and restores it
+    /// (session_park.cpp:55-67), so it names whichever slot was spilled last elsewhere.
+    bool block_checkpoint(int64_t to, const std::vector<int64_t>& prompt, int read_slot);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
     bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp

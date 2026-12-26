@@ -297,6 +297,10 @@ Flow SessionRequest::read_to(int64_t to) {
     // the position is the chunk's end; a state that refuses is noted, not an error.  Both chunk paths ask: the
     // synchronized chunk (`!beside`) leaves the loop early and skips its progress and image code.
     PeriodicCheckpoint periodic(rt_.session().periodic_checkpoint_every());
+    // The slot this read is filling, the same choice slot_bind binds to (request_restore.cpp:114). Its cells are in
+    // VRAM while the read runs; the block index must bind to it rather than trust active_slot(), which slot_bind only
+    // sets on the paths that bind a slot (request_restore.cpp:155).
+    const int read_slot = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot;
     // The block index takes a state at a chunk end that is itself a multiple of the stride, and the extent stored must
     // be that end (prompt_parts.hpp: AbsoluteCheckpoint).
     AbsoluteCheckpoint indexed_blocks(rt_.blocks.enabled() ? rt_.blocks.stride() : 0);
@@ -311,7 +315,7 @@ Flow SessionRequest::read_to(int64_t to) {
         // The block index takes a state at a chunk end that is itself a multiple of the stride: the extent stored must
         // be the extent the state belongs to, so it cannot be a boundary below the read's end (prompt_parts.hpp).
         if (const int64_t boundary = indexed_blocks.due(at, to)) {
-            if (!rt_.block_checkpoint(boundary, ids)) {
+            if (!rt_.block_checkpoint(boundary, ids, read_slot)) {
                 std::printf("ERR saving a block index state failed: %s\n", runtime_.err.c_str());
                 return Flow::error;
             }
@@ -402,7 +406,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
+                rt_.blocks.enabled() ? (int) rt_.blocks.stride() : 0);
             const int grid = gs.grid;
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;

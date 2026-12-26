@@ -104,6 +104,20 @@ void last_look_dump(const char* why) {
 void Runtime::report_conversations(long long restored, double restored_ms) {
     if (!conversations) return;
     report_park_pool();
+    // The block index's figures on their own line. --kv-block-index-mib is sized in MiB and a running state costs about
+    // 63 MiB, so the budget is really a count of boundaries held across every conversation: an operator sizing it needs
+    // to see how many were stored, how many joined a state another conversation already held, and how full it is. The
+    // conversation line's shape belongs to the RAM tier, so these do not ride on it.
+    if (blocks.enabled()) {
+        const auto st = blocks.stats();
+        basalt::log::info("basalt serve",
+                          "block index: %llu of %llu MiB held, %zu records over %zu boundaries "
+                          "(%llu stored, %llu joined, %llu matched, %llu refused, %llu dropped)",
+                          (unsigned long long) (st.bytes >> 20), (unsigned long long) (st.budget >> 20),
+                          st.records, st.entries, (unsigned long long) st.stored, (unsigned long long) st.joined,
+                          (unsigned long long) st.hits, (unsigned long long) st.refused,
+                          (unsigned long long) st.dropped);
+    }
     // The disk tier's figures ride along, under their own names: a write or a read that went to disk is not the RAM
     // tier's, and a counter that mixes them cannot tell a tier that is working from one that is refused.
     basalt::protocol::DiskFigures df;

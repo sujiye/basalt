@@ -536,6 +536,12 @@ void Runtime::drop_slot(int b) {
     sl.ids.clear();
     sl.imgs.clear();
     sl.checks.clear();
+    // The cells go with it: kv_trim(0) releases them, so the proof that they held a conversation is no longer true.
+    // This is not a whole-struct reset, so `sl = BSlot{}` does not cover it - and its callers are end_slot (a slot
+    // that was preempted or has no prompt cache) and release_unheld_slots, both of which leave the slot offered
+    // again with `cached` false, so nothing else clears the proof in between.
+    sl.cells_verified = 0;
+    sl.cells_owner_key = 0;
     slot_session(b).kv_trim(0);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }
